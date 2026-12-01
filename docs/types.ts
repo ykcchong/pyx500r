@@ -28,6 +28,7 @@ export interface SampleInfo {
   name: string;
   source: string;
   start_timestamp: string | null;
+  stored_metadata: Record<string, unknown>;
 }
 
 /** One acquisition experiment (scan function). (models.ExperimentInfo) */
@@ -39,6 +40,7 @@ export interface ExperimentInfo {
   /** "positive" | "negative" | "unknown" */
   polarity: string;
   cycle_count: number;
+  stored_metadata: Record<string, unknown>;
 }
 
 /** A device/instrument record. (models.InstrumentInfo) */
@@ -50,9 +52,41 @@ export interface InstrumentInfo {
   model_name: string | null;
   serial_number: string | null;
   is_mass_spectrometer: boolean;
+  stored_metadata: Record<string, unknown>;
 }
 
-/** Lightweight spectrum metadata — cheap to fetch. (models.SpectrumMetadata) */
+/** Recoverable diagnostic: corruption is represented as data, not an exception. */
+export interface ReadIssue {
+  code: string;
+  message: string;
+  severity: "error" | "warning";
+  sample_index: number | null;
+  experiment_index: number | null;
+  cycle_index: number | null;
+  record_id: string | null;
+}
+
+export interface ScanAcquisitionMetadata {
+  scan_index: number | null;
+  tic: number | null;
+  base_peak_intensity: number | null;
+  precursor_charge: number | null;
+  collision_energy: number | null;
+  second_precursor_mz: number | null;
+  second_precursor_charge: number | null;
+  mass_range_start: number | null;
+  mass_range_stop: number | null;
+  mass_range_step: number | null;
+  mass_range_dwell: number | null;
+  ramp_value: number | null;
+  calibration_slope: number | null;
+  calibration_delay: number | null;
+  tdc_resolution: number | null;
+  compressed_size: number | null;
+  compressed_offset: number | null;
+}
+
+/** Spectrum metadata and read diagnostics (point counting validates the record). (models.SpectrumMetadata) */
 export interface SpectrumMetadata {
   sample_index: number;
   experiment_index: number;
@@ -66,6 +100,8 @@ export interface SpectrumMetadata {
   isolation_target_mz: number | null;
   isolation_lower_offset: number | null;
   isolation_upper_offset: number | null;
+  acquisition: ScanAcquisitionMetadata | null;
+  issues: ReadIssue[];
 }
 
 /**
@@ -85,6 +121,8 @@ export interface SpectrumData {
   isolation_target_mz: number | null;
   isolation_lower_offset: number | null;
   isolation_upper_offset: number | null;
+  acquisition: ScanAcquisitionMetadata | null;
+  issues: ReadIssue[];
 }
 
 /** A chromatogram (TIC/BPC). (models.Chromatogram) */
@@ -93,6 +131,7 @@ export interface Chromatogram {
   intensities: number[];
   experiment_index: number | null;
   ms_level: number | null;
+  issues: ReadIssue[];
 }
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -119,10 +158,12 @@ export interface XicChromatogram {
   mz_lower: number;
   mz_upper: number;
   status: number;
+  issues: ReadIssue[];
 }
 
 /** A compound (target) definition. (models.CompoundInfo) */
 export interface CompoundInfo {
+  index: number | null;
   name: string;
   group_name: string;
   formula: string | null;
@@ -360,4 +401,104 @@ export interface Page<T> {
   page: number;
   size: number;
   items: T[];
+}
+
+
+/** Scalar device trace identity. Sample IDs are stored sidecar IDs. */
+export interface ChannelInfo {
+  sample_id: number;
+  trace_id: string;
+  trace_type: string;
+  units: string | null;
+  device_id: string | null;
+  stored_metadata: Record<string, unknown>;
+}
+
+export interface IntegratedPeak {
+  retention_time: number;
+  area: number;
+  height: number;
+  start_rt: number;
+  start_y: number;
+  end_rt: number;
+  end_y: number;
+  apex_rt: number;
+  apex_y: number;
+  half_height_start_rt: number;
+  half_height_end_rt: number;
+  noise: number;
+}
+
+export interface IntegrationResult {
+  peaks: IntegratedPeak[];
+  issues: ReadIssue[];
+  /** Applied to raw area by the quantitation workflow, not by the integrator. */
+  area_scale_factor: number;
+}
+
+export interface CalibrationFit {
+  regression_type: number;
+  weighting: number;
+  coefficients: number[];
+  x_range: [number, number] | null;
+  weights: number[];
+  correlation: number | null;
+  standard_deviation: number | null;
+  average_error: number | null;
+  rms_error: number | null;
+  issues: ReadIssue[];
+}
+
+export interface ConcentrationResult {
+  concentration: number | null;
+  issues: ReadIssue[];
+}
+
+export interface QuantitationRecord {
+  sample_index: number;
+  response: number | null;
+  actual_concentration: number | null;
+  use_for_calibration: boolean;
+  dilution_factor: number;
+  internal_standard_response: number | null;
+  internal_standard_concentration: number | null;
+  issues: ReadIssue[];
+  integrated_peak: IntegratedPeak | null;
+  area_scale_factor: number;
+}
+
+export interface QuantitationBatch {
+  calibration: CalibrationFit;
+  records: QuantitationRecord[];
+  results: ConcentrationResult[];
+  calibrator_sample_indices: number[];
+  excluded_calibrator_sample_indices: number[];
+  calibration_selection: AutoCalibrationResult | null;
+}
+
+export interface AutoRegressionOptions {
+  minimum_correlation: number;
+  accuracy_first_level: number;
+  accuracy_higher_levels: number;
+  cv_first_level: number;
+  cv_higher_levels: number;
+  max_total_outliers: number;
+  max_outliers_per_level: number;
+  allow_outside_range: boolean;
+  only_statistical_outliers: boolean;
+  multiple_starts: boolean;
+  expand_both_directions: boolean;
+}
+
+export interface AutoCalibrationResult {
+  calibration: CalibrationFit;
+  used_indices: number[];
+  excluded_indices: number[];
+  input_levels: number;
+  start_used_level: number;
+  end_used_level: number;
+  start_used_concentration: number;
+  end_used_concentration: number;
+  num_outliers: number;
+  issues: ReadIssue[];
 }

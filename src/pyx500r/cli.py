@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import sqlite3
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -21,7 +22,6 @@ from typing import Any, Sequence
 
 from ._cli_common import parse_transitions as _parse_transitions
 from ._cli_common import ppm_tolerance as _ppm_tolerance
-from .centroid import centroid_spectrum
 from .reader import open_wiff2
 
 
@@ -52,6 +52,12 @@ def _build_parser() -> argparse.ArgumentParser:
     # ── list ──
     list_p = sub.add_parser("list", help="List samples and experiments in WIFF2 files")
     list_p.add_argument("paths", nargs="+", help="WIFF2 file path(s) or glob(s)")
+
+    meta_p = sub.add_parser("metadata", help="Export stored acquisition metadata as JSON")
+    meta_p.add_argument("path", help="WIFF2 acquisition path")
+    meta_p.add_argument("-o", "--output", help="Output file (default: standard output)")
+    meta_p.add_argument("--include-blobs", action="store_true", help="Include opaque BLOBs as reversible base64")
+    meta_p.add_argument("--validate-scans", action="store_true", help="Read all scans and include corruption diagnostics")
 
     # ── transitions ──
     trans_p = sub.add_parser(
@@ -124,6 +130,23 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     return parser
+
+
+def _cmd_metadata(args: argparse.Namespace) -> int:
+    try:
+        with open_wiff2(args.path) as reader:
+            if args.validate_scans:
+                for sample in reader.list_samples():
+                    for experiment in reader.get_experiments(sample.index):
+                        for _ in reader.iter_spectra(sample.index, experiment.index, return_arrays=True):
+                            pass
+            result = reader.export_metadata(args.output, include_blobs=args.include_blobs)
+            if args.output is None:
+                print(json.dumps(result, indent=2, allow_nan=False))
+        return 0
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as error:
+        print(f"Metadata export failed: {error}", file=sys.stderr)
+        return 1
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -219,11 +242,8 @@ def _process_file(
                     mz_arr = spectrum.mz
                     int_arr = spectrum.intensities
                 else:
-                    mz_arr, int_arr = centroid_spectrum(
-                        spectrum.mz,
-                        spectrum.intensities,
-                        centroid_percentage=centroid_pct,
-                        return_arrays=True,
+                    mz_arr, int_arr = reader.centroid_spectrum(
+                        spectrum, centroid_percentage=centroid_pct,
                     )
 
                 product_ions = []
@@ -347,11 +367,8 @@ def _process_file_transitions(
                 mz_arr = spectrum.mz
                 int_arr = spectrum.intensities
             else:
-                mz_arr, int_arr = centroid_spectrum(
-                    spectrum.mz,
-                    spectrum.intensities,
-                    centroid_percentage=centroid_pct,
-                    return_arrays=True,
+                mz_arr, int_arr = reader.centroid_spectrum(
+                    spectrum, centroid_percentage=centroid_pct,
                 )
 
             # For each matched transition, search for requested product ions
@@ -546,6 +563,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "list":
         return _cmd_list(args)
+    elif args.command == "metadata":
+        return _cmd_metadata(args)
     elif args.command == "transitions":
         return _cmd_transitions(args)
     else:

@@ -11,26 +11,32 @@ Centroiding is provided by :mod:`pyx500r.centroid` (ported from
 
 from __future__ import annotations
 
+import json
+import math
 import sqlite3
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
+from ._metadata import json_value
+from ._scan_validation import safe_tof_prefix
+from .centroid import centroid_spectrum as _centroid_impl
 from .crypto import WIFF2_PASSWORD, decrypt_database
 from .models import (
     Chromatogram,
     ExperimentInfo,
     InstrumentInfo,
+    ReadIssue,
     SampleInfo,
+    ScanAcquisitionMetadata,
     SpectrumData,
     SpectrumMetadata,
+    XicChromatogram,
 )
-from .tof import decompress_tof
-
-from .centroid import centroid_spectrum as _centroid_impl
+from .tof import TofCalibration, decompress_tof
 
 # Offset of the contiguous record section inside a ``.wiff.scan`` file.
 _SCAN_DATA_OFFSET = 44
@@ -97,6 +103,7 @@ class _ScanRow:
     precursor_mass: float | None
     center_mass: float | None
     center_mass_width: float | None
+    acquisition: ScanAcquisitionMetadata | None = None
 
     def __contains__(self, key: str) -> bool:
         return key in {
@@ -150,10 +157,13 @@ class WiffReader:
             raise FileNotFoundError(f"WIFF2 file does not exist: {self.wiff_path}")
 
         self._scan_path = self.wiff_path.with_suffix(".wiff.scan")
-        if not self._scan_path.exists():
-            raise FileNotFoundError(f"Companion scan file is missing: {self._scan_path}")
-
-        self._scan_bytes: bytes | None = self._scan_path.read_bytes()
+        self._issues: dict[tuple, ReadIssue] = {}
+        self._issues_by_scan: dict[tuple[int, int, int], dict[str, ReadIssue]] = {}
+        self._metadata_tables: dict[str, list[dict]] = {}
+        self._metadata_schema: dict[str, str] = {}
+        self._stored_scan_rows: dict[tuple[int, int, int], dict] = {}
+        self._scan_file_issue: str | None = None
+        self._scan_bytes: bytes | None = self._read_scan_file()
         self._scan_view: memoryview | None = memoryview(self._scan_bytes)
         self._time_bins_cache: dict[tuple[int, int], int] = {}
         self._cycle_times_cache: dict[tuple[int, int], list[float]] = {}
@@ -179,6 +189,73 @@ class WiffReader:
             conn.close()
             self._conn = None
 
+    def _flag(self, code, message, row=None, severity="error"):
+        indices = (row.sample_index, row.experiment_index, row.cycle_index) if row else (None, None, None)
+        key = (*indices, code)
+        if key not in self._issues:
+            issue = ReadIssue(code, message, severity, *indices)
+            self._issues[key] = issue
+            if row is not None:
+                self._issues_by_scan.setdefault(indices, {})[code] = issue
+
+    def _read_scan_file(self) -> bytes:
+        try:
+            data = self._scan_path.read_bytes()
+            self._scan_file_issue = None
+            return data
+        except OSError as error:
+            self._scan_file_issue = str(error)
+            self._flag("scan_file_unavailable", f"Cannot read companion scan file: {error}")
+            return b""
+
+    def _scan_issues(self, row):
+        return tuple(self._issues_by_scan.get(
+            (row.sample_index, row.experiment_index, row.cycle_index), {}
+        ).values())
+
+    @property
+    def read_issues(self) -> tuple[ReadIssue, ...]:
+        """Unique diagnostics encountered so far, including file-level issues."""
+        return tuple(self._issues.values())
+
+    @staticmethod
+    def _acquisition_metadata(row):
+        columns = {
+            "scan_index": "scanIndex", "tic": "tic", "base_peak_intensity": "bpc",
+            "precursor_charge": "precursorCharge", "collision_energy": "ce",
+            "second_precursor_mz": "secondPrecursorMass", "second_precursor_charge": "secondPrecursorCharge",
+            "mass_range_start": "massRangeStart", "mass_range_stop": "massRangeStop",
+            "mass_range_step": "massRangeStep", "mass_range_dwell": "massRangeDwell",
+            "ramp_value": "rampValue", "calibration_slope": "slope", "calibration_delay": "delay",
+            "tdc_resolution": "tdcResolution", "compressed_size": "size", "compressed_offset": "offset",
+        }
+        return ScanAcquisitionMetadata(**{name: _row_get(row, column) for name, column in columns.items()})
+
+    def get_stored_scan_metadata(self, sample_index=0, experiment_index=0, cycle_index=0, *, include_blobs=False):
+        """JSON-ready stored columns, preserving zeros, nulls and unrecognized fields."""
+        self._scan_item(sample_index, experiment_index, cycle_index)
+        return json_value(self._stored_scan_rows.get(
+            (sample_index, experiment_index, cycle_index), {}
+        ), include_blobs)
+
+    def export_metadata(self, path: str | Path | None = None, *, include_blobs=False) -> dict:
+        """Export all stored user tables and schema to strict JSON.
+
+        Opaque blobs have size/hash descriptors unless include_blobs=True,
+        which includes reversible base64. This never decodes scan data or
+        deserializes method blobs. Diagnostics cover scans read so far.
+        """
+        result = {
+            "format": "pyx500r.wiff2.metadata.v1", "source": str(self.wiff_path),
+            "schema": dict(self._metadata_schema),
+            "diagnostics_scope": "encountered_reads",
+            "tables": json_value(self._metadata_tables, include_blobs),
+            "read_issues": [asdict(issue) for issue in self.read_issues],
+        }
+        if path is not None:
+            Path(path).write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+        return result
+
     # ------------------------------------------------------------------ #
     # lifecycle
     # ------------------------------------------------------------------ #
@@ -197,26 +274,13 @@ class WiffReader:
 
     @staticmethod
     def _connect(raw_db: bytes) -> sqlite3.Connection:
-        conn = sqlite3.connect(":memory:")
-        if hasattr(conn, "deserialize"):
-            conn.deserialize(raw_db)
-            return conn
-        # Fallback for Python builds without serialize/deserialize support.
-        conn.close()
-        import tempfile
-
-        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        try:
-            tmp.write(raw_db)
-            tmp.flush()
-        finally:
-            tmp.close()
-        return sqlite3.connect(tmp.name)
+        from ._sqlite import connect_snapshot
+        return connect_snapshot(raw_db)
 
     @property
     def _scan(self) -> bytes:
         if self._scan_bytes is None:
-            self._scan_bytes = self._scan_path.read_bytes()
+            self._scan_bytes = self._read_scan_file()
             self._scan_view = memoryview(self._scan_bytes)
         return self._scan_bytes
 
@@ -231,9 +295,16 @@ class WiffReader:
         if self._conn is None:
             raise RuntimeError("WIFF2 metadata connection is not available")
 
+        for table in self._conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall():
+            name = table["name"]
+            quoted = '"' + name.replace('"', '""') + '"'
+            self._metadata_tables[name] = [dict(row) for row in self._conn.execute(f"SELECT * FROM {quoted}")]
+            self._metadata_schema[name] = table["sql"]
+
         sample_rows = self._conn.execute(
-            "SELECT sample_id, sample_index, guid, name, file_path, created_date, deviceRunInfo_id "
-            "FROM sample ORDER BY sample_index"
+            "SELECT * FROM sample ORDER BY sample_index"
         ).fetchall()
         sample_id_to_index: dict[int, int] = {}
         for row in sample_rows:
@@ -255,6 +326,7 @@ class WiffReader:
                     name=sample.name,
                     source=str(sample.file_path or ""),
                     start_timestamp=sample.created_date,
+                    stored_metadata=json_value(dict(row)),
                 )
             )
 
@@ -271,6 +343,11 @@ class WiffReader:
             ).fetchall()
         ]
 
+        self._stored_scan_rows = {
+            (sample_id_to_index[row["sample_id"]], row["experiment_index"], row["cycleIndex"]): row
+            for row in self._metadata_tables.get("scanItems", [])
+            if row["sample_id"] in sample_id_to_index
+        }
         scan_rows = self._conn.execute(
             "SELECT * FROM scanItems ORDER BY sample_id, experiment_index, cycleIndex"
         ).fetchall()
@@ -294,6 +371,7 @@ class WiffReader:
                 precursor_mass=_positive_float(_row_get(row, "precursorMass")),
                 center_mass=_positive_float(_row_get(row, "centerMass")),
                 center_mass_width=_positive_float(_row_get(row, "centerMassWidth")),
+                acquisition=self._acquisition_metadata(row),
             )
             key = (scan.sample_index, scan.experiment_index, scan.cycle_index)
             self._scan_cache[key] = scan
@@ -308,8 +386,7 @@ class WiffReader:
 
         for sample in self._sample_rows.values():
             rows = self._conn.execute(
-                "SELECT experiment_id, name, polarity, idaType, timeBinsToSum "
-                "FROM experimentRunInfo WHERE deviceRunInfo_id = ? "
+                "SELECT * FROM experimentRunInfo WHERE deviceRunInfo_id = ? "
                 "ORDER BY experiment_id",
                 (sample.device_run_info_id,),
             ).fetchall()
@@ -325,6 +402,7 @@ class WiffReader:
                     ms_level=int(row["idaType"]) if row["idaType"] else 1,
                     polarity=_POLARITY.get(row["polarity"], "unknown"),
                     cycle_count=count_map.get((sample.sample_index, exp_index), 0),
+                    stored_metadata=json_value(dict(row)),
                 )
                 experiments.append(info)
                 self._experiment_info_cache[(sample.sample_index, exp_index)] = info
@@ -365,6 +443,10 @@ class WiffReader:
                     model_name=row.device_model,
                     serial_number=row.serial_number,
                     is_mass_spectrometer=row.device_type == 0,
+                    stored_metadata=json_value(sorted(
+                        self._metadata_tables.get("device_identifier", []),
+                        key=lambda item: item["device_identifier_id"],
+                    )[instrument_index]),
                 )
                 for instrument_index, row in enumerate(self._device_rows)
             ]
@@ -400,6 +482,62 @@ class WiffReader:
         )
         self._tic_cache[key] = tic
         return tic
+
+    def get_experiment_bpc(self, sample_index=0, experiment_index=0) -> Chromatogram:
+        """Base peak trace, using stored values when present."""
+        self._experiment_info(sample_index, experiment_index)
+        times, values, issues = [], [], []
+        for row in self._scan_by_experiment.get((sample_index, experiment_index), []):
+            value = row.acquisition.base_peak_intensity
+            if value is None:
+                spectrum = self.get_spectrum(sample_index, experiment_index, row.cycle_index, return_arrays=True)
+                value = float(np.max(spectrum.intensities)) if len(spectrum.intensities) else 0.0
+                issues.extend(spectrum.issues)
+            times.append(row.retention_time)
+            values.append(value)
+        return Chromatogram(times, values, experiment_index,
+                            self._experiment_ms_level(sample_index, experiment_index), tuple(issues))
+
+    def get_scan_xics(
+        self, mass_ranges, sample_index=0, experiment_index=0, *,
+        cycle_range=None, time_range=None,
+    ) -> list[XicChromatogram]:
+        """Extract multiple inclusive m/z windows in one pass over profile scans.
+
+        Times are minutes and cycle bounds are inclusive stored cycle IDs.
+        Intensities are sums of decoded profile counts; these are not a
+        reimplementation of the native quantitation engine's XIC processing.
+        Partial scans contribute recovered counts and carry their diagnostics.
+        """
+        windows = [(float(lo), float(hi)) for lo, hi in mass_ranges]
+        if any(not math.isfinite(lo) or not math.isfinite(hi) or lo > hi for lo, hi in windows):
+            raise ValueError("Mass ranges must have finite, ordered bounds")
+        times, traces, issues = [], [[] for _ in windows], []
+        for spectrum in self.iter_spectra(sample_index, experiment_index, return_arrays=True,
+                                          cycle_range=cycle_range, time_range=time_range):
+            times.append(spectrum.scan_time)
+            issues.extend(spectrum.issues)
+            for (lo, hi), trace in zip(windows, traces):
+                left = np.searchsorted(spectrum.mz, lo, side="left")
+                right = np.searchsorted(spectrum.mz, hi, side="right")
+                trace.append(float(np.sum(spectrum.intensities[left:right], dtype=np.float64)))
+        return [XicChromatogram(
+            f"scan:{sample_index}:{experiment_index}:{lo:g}-{hi:g}",
+            str(sample_index), list(times), trace, lo, hi, 0, tuple(issues),
+        ) for (lo, hi), trace in zip(windows, traces)]
+
+    def get_xic(self, mz_lower, mz_upper, sample_index=0, experiment_index=0, **kwargs) -> XicChromatogram:
+        """Extract one profile-count m/z window; see get_scan_xics."""
+        return self.get_scan_xics([(mz_lower, mz_upper)], sample_index, experiment_index, **kwargs)[0]
+
+    def open_timeseries(self):
+        """Open this acquisition's device sidecar as a separate context manager.
+
+        Channel sample IDs are retained verbatim; no sample association is
+        inferred from the WIFF2 container's IDs.
+        """
+        from .timeseries import open_timeseries
+        return open_timeseries(self.wiff_path.with_suffix(".timeseries.data"))
 
     def get_sample_tic(self, sample_index: int = 0) -> Chromatogram:
         from heapq import merge
@@ -465,16 +603,36 @@ class WiffReader:
         cycle_index: int = 0,
         centroid: bool = False,
         return_arrays: bool = False,
+        *,
+        centroid_method: str = "sciex",
+        centroid_percentage: float = 50.0,
+        intensity_mode: str = "height",
+        noise_level: float = 0.0,
+        framing_zeros: int = 0,
     ) -> SpectrumData:
+        if not isinstance(framing_zeros, int) or framing_zeros < 0:
+            raise ValueError("framing_zeros must be a nonnegative integer")
         row = self._scan_item(sample_index, experiment_index, cycle_index)
         mz, intensities = self._decode_spectrum(sample_index, experiment_index, row)
 
         if centroid:
-            mz, intensities = _centroid_impl(mz, intensities, return_arrays=True)
+            mz, intensities = self._centroid_profile(
+                row, mz, intensities, centroid_method,
+                centroid_percentage, intensity_mode, noise_level,
+            )
         elif not return_arrays:
             # Ensure float dtype for consistency before converting to list
             if intensities.dtype != np.float64:
                 intensities = intensities.astype(np.float64)
+
+        if framing_zeros and len(mz):
+            from .centroid import add_framing_zeros
+            delta = row.slope * row.tdc_resolution * self._time_bins_to_sum(sample_index, experiment_index)
+            mz, intensities = add_framing_zeros(
+                mz, intensities, lambda mass: 2 * delta * math.sqrt(mass) + delta * delta,
+                half_insert=framing_zeros,
+            )
+            mz, intensities = np.asarray(mz), np.asarray(intensities, dtype=np.float64)
 
         if not return_arrays:
             # Convert to Python lists at the API boundary for backward compatibility
@@ -495,6 +653,43 @@ class WiffReader:
             isolation_target_mz=target,
             isolation_lower_offset=lower,
             isolation_upper_offset=upper,
+            acquisition=row.acquisition,
+            issues=self._scan_issues(row),
+        )
+
+    def _centroid_profile(
+        self, row: _ScanRow, mz, intensities, method="sciex",
+        percentage=50.0, intensity_mode="height", noise_level=0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        calibration = None
+        if len(mz):
+            calibration = TofCalibration(row.slope, row.delay, row.tdc_resolution)
+        return _centroid_impl(
+            mz, intensities, centroid_percentage=percentage, return_arrays=True,
+            method=method, intensity_mode=intensity_mode, noise_level=noise_level,
+            calibration=calibration,
+            number_of_time_bins_to_sum=self._time_bins_to_sum(
+                row.sample_index, row.experiment_index,
+            ),
+        )
+
+    def centroid_spectrum(
+        self, spectrum: SpectrumData, *, centroid_percentage=50.0,
+        method="sciex", intensity_mode="height", noise_level=0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Centroid a decoded profile using this acquisition's TOF calibration.
+
+        Returns NumPy arrays. The spectrum must originate from this reader;
+        indices identify the scan whose calibration and bin summing are used.
+        """
+        if spectrum.centroided:
+            raise ValueError("spectrum is already centroided")
+        row = self._scan_item(
+            spectrum.sample_index, spectrum.experiment_index, spectrum.cycle_index,
+        )
+        return self._centroid_profile(
+            row, spectrum.mz, spectrum.intensities,
+            method, centroid_percentage, intensity_mode, noise_level,
         )
 
     def get_spectrum_metadata(
@@ -521,30 +716,48 @@ class WiffReader:
             isolation_target_mz=target,
             isolation_lower_offset=lower,
             isolation_upper_offset=upper,
+            acquisition=row.acquisition,
+            issues=self._scan_issues(row),
         )
 
     def iter_spectra(
-        self,
-        sample_index: int = 0,
-        experiment_index: int = 0,
-        limit: int | None = None,
-        return_arrays: bool = False,
+        self, sample_index: int = 0, experiment_index: int = 0,
+        limit: int | None = None, return_arrays: bool = False, *,
+        cycle_range=None, time_range=None, centroid=False,
+        centroid_method="sciex", centroid_percentage=50.0,
+        intensity_mode="height", noise_level=0.0, framing_zeros=0,
     ) -> Iterator[SpectrumData]:
-        # Auto-prefetch on first use to avoid per-cycle SQLite round-trips
-        if (sample_index, experiment_index, 0) not in self._prefetch_cache:
-            self.prefetch_experiment(sample_index, experiment_index)
+        """Read stored cycles, optionally filtering inclusive ID/time bounds.
 
-        cycle_count = len(
-            self.get_cycle_times(sample_index=sample_index, experiment_index=experiment_index)
-        )
-        max_cycles = cycle_count if limit is None else min(cycle_count, limit)
-        for cycle_index in range(max_cycles):
+        Time bounds use minutes. Limit counts matching records, including
+        flagged and genuinely empty scans; missing cycle IDs are never probed.
+        """
+        self._experiment_info(sample_index, experiment_index)
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be nonnegative")
+        for name, bounds in (("cycle_range", cycle_range), ("time_range", time_range)):
+            if bounds is not None and (len(bounds) != 2 or not all(math.isfinite(v) for v in bounds) or bounds[0] > bounds[1]):
+                raise ValueError(f"{name} must contain two finite, ordered bounds")
+        emitted = 0
+        for row in self._scan_by_experiment.get((sample_index, experiment_index), []):
+            if cycle_range is not None and not cycle_range[0] <= row.cycle_index <= cycle_range[1]:
+                continue
+            if time_range is not None and not time_range[0] <= row.retention_time <= time_range[1]:
+                continue
+            if limit is not None and emitted >= limit:
+                break
             yield self.get_spectrum(
-                sample_index=sample_index,
-                experiment_index=experiment_index,
-                cycle_index=cycle_index,
-                return_arrays=return_arrays,
+                sample_index, experiment_index, row.cycle_index,
+                centroid=centroid, return_arrays=return_arrays,
+                centroid_method=centroid_method, centroid_percentage=centroid_percentage,
+                intensity_mode=intensity_mode, noise_level=noise_level, framing_zeros=framing_zeros,
             )
+            emitted += 1
+
+    def get_cycle_indices(self, sample_index=0, experiment_index=0) -> list[int]:
+        """Actual stored cycle IDs, aligned with get_cycle_times and experiment TIC."""
+        self._experiment_info(sample_index, experiment_index)
+        return [row.cycle_index for row in self._scan_by_experiment.get((sample_index, experiment_index), [])]
 
     # ------------------------------------------------------------------ #
     # internals
@@ -582,58 +795,82 @@ class WiffReader:
             )
         return row
 
-    def _decode_point_count(
-        self, sample_index: int, experiment_index: int, row: _ScanRow
-    ) -> int:
-        """Return the number of decoded points without computing the m/z axis.
+    def _scan_stream(self, row):
+        if row.size < 0:
+            self._flag("invalid_record_bounds", "Negative stored scan size", row)
+            return None
+        if row.size == 0:
+            if row.tic:
+                self._flag("empty_record_nonzero_tic", "Zero-size record has a nonzero stored TIC", row)
+            return None
+        if row.offset < 0:
+            self._flag("invalid_record_bounds", "Negative stored scan offset", row)
+            return None
+        data = self._scan
+        if self._scan_file_issue:
+            self._flag("scan_file_unavailable", self._scan_file_issue, row)
+            return None
+        start = _SCAN_DATA_OFFSET + row.offset
+        stop = start + row.size
+        if start >= len(data):
+            self._flag("record_out_of_bounds", "Scan starts beyond available companion data", row)
+            return None
+        if stop > len(data):
+            self._flag("truncated_record", "Scan extends beyond available companion data; recovering complete tokens", row)
+            stop = len(data)
+        sentinel = data.find(_SCAN_SENTINEL, start, stop)
+        if sentinel < 0:
+            self._flag("missing_tof_marker", "Nonempty record has no supported TOF marker", row)
+            return None
+        stream = self._scan_buffer[sentinel:stop]
+        end, error = safe_tof_prefix(np.frombuffer(stream, dtype=np.uint8))
+        if error:
+            code, message = {
+                1: ("truncated_tof_header", "TOF marker lacks its starting-bin header"),
+                2: ("truncated_tof_token", "TOF token lacks its intensity/run-length bytes"),
+                3: ("invalid_tof_token", "Reserved TOF token encountered"),
+            }[error]
+            self._flag(code, message, row)
+        return stream[:end] if end >= 8 else None
 
-        Skips the per-point quadratic m/z calibration done in
-        :meth:`_decode_spectrum`, which is unnecessary for metadata.
-        """
+    def _decode_scan(self, sample_index, experiment_index, row, calibrated):
+        empty = (np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64))
+        stream = self._scan_stream(row)
+        if stream is None:
+            return empty
+        n = self._time_bins_to_sum(sample_index, experiment_index)
+        if (not all(math.isfinite(value) for value in (row.slope, row.delay, row.tdc_resolution))
+                or row.slope <= 0 or row.tdc_resolution <= 0 or n <= 0):
+            self._flag("invalid_calibration", "Scan has invalid TOF calibration or bin summing", row)
+            return empty
+        kwargs = {"cal_a": row.slope, "cal_t0": row.delay, "time_resolution": row.tdc_resolution} if calibrated else {}
+        try:
+            mz, intensities = decompress_tof(stream, number_of_time_bins_to_sum=n,
+                                            return_arrays=True, **kwargs)
+        except (ValueError, IndexError, OverflowError) as error:
+            self._flag("tof_decode_failed", f"TOF decoding failed: {error}", row)
+            return empty
+        if calibrated and (not np.all(np.isfinite(mz)) or np.any(np.diff(mz) <= 0)):
+            self._flag("invalid_mass_axis", "Decoded mass axis is nonfinite or non-increasing", row)
+            return empty
+        stored_tic = row.acquisition.tic if row.acquisition is not None else row.tic
+        if stored_tic is not None and not np.isclose(float(np.sum(intensities)), stored_tic, rtol=1e-6, atol=1e-8):
+            self._flag("tic_mismatch", "Recovered intensity sum differs from stored TIC", row, severity="warning")
+        if row.acquisition is not None and row.acquisition.base_peak_intensity is not None:
+            maximum = float(np.max(intensities)) if len(intensities) else 0.0
+            if not np.isclose(maximum, row.acquisition.base_peak_intensity, rtol=1e-6, atol=1e-8):
+                self._flag("base_peak_mismatch", "Recovered base-peak intensity differs from stored value", row, severity="warning")
+        return mz, intensities
+
+    def _decode_point_count(self, sample_index, experiment_index, row) -> int:
         key = (sample_index, experiment_index, row.cycle_index)
-        if key in self._point_count_cache:
-            return self._point_count_cache[key]
-        if row.size <= 0:
-            self._point_count_cache[key] = 0
-            return 0
-        start = _SCAN_DATA_OFFSET + row.offset
-        stop = start + row.size
-        sentinel = self._scan.find(_SCAN_SENTINEL, start, stop)
-        if sentinel < 0:
-            self._point_count_cache[key] = 0
-            return 0
-        stream = self._scan_buffer[sentinel:stop]
-        n = self._time_bins_to_sum(sample_index, experiment_index)
-        bins, _ = decompress_tof(
-            stream,
-            number_of_time_bins_to_sum=n,
-            return_arrays=True,
-        )
-        point_count = len(bins)
-        self._point_count_cache[key] = point_count
-        return point_count
+        if key not in self._point_count_cache:
+            points, _ = self._decode_scan(sample_index, experiment_index, row, True)
+            self._point_count_cache[key] = len(points)
+        return self._point_count_cache[key]
 
-    def _decode_spectrum(
-        self, sample_index: int, experiment_index: int, row: _ScanRow
-    ) -> tuple[np.ndarray, np.ndarray]:
-        if row.size <= 0:
-            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
-        start = _SCAN_DATA_OFFSET + row.offset
-        stop = start + row.size
-        sentinel = self._scan.find(_SCAN_SENTINEL, start, stop)
-        if sentinel < 0:
-            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
-        stream = self._scan_buffer[sentinel:stop]
-        n = self._time_bins_to_sum(sample_index, experiment_index)
-        # Use calibrated decompression — m/z computed inside the JIT kernel
-        return decompress_tof(
-            stream,
-            number_of_time_bins_to_sum=n,
-            cal_a=row.slope,
-            cal_t0=row.delay,
-            time_resolution=row.tdc_resolution,
-            return_arrays=True,
-        )
+    def _decode_spectrum(self, sample_index, experiment_index, row):
+        return self._decode_scan(sample_index, experiment_index, row, True)
 
     @staticmethod
     def _precursor_mz(row: _ScanRow) -> float | None:

@@ -26,7 +26,6 @@ from pathlib import Path
 
 import numpy as np
 
-from .centroid import centroid_spectrum
 from .reader import open_wiff2
 
 
@@ -58,11 +57,7 @@ def _process_file(args: tuple[Path, int, int, bool]) -> dict[str, np.ndarray] | 
                             continue
 
                         if not no_centroid:
-                            mz_arr, int_arr = centroid_spectrum(
-                                mz_arr, int_arr,
-                                centroid_percentage=50.0,
-                                return_arrays=True,
-                            )
+                            mz_arr, int_arr = reader.centroid_spectrum(spec)
 
                         # Sort by intensity descending, take top_n
                         order = np.argsort(int_arr)[::-1][:top_n]

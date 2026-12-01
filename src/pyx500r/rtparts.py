@@ -11,74 +11,20 @@ This module uses a pure-Python BinaryFormatter reimplementation
 from __future__ import annotations
 
 import io
-import json
-import os
 import sqlite3
 import struct
-import subprocess
-import tempfile
-from pathlib import Path
-import re
 from typing import Any
 
-def _find_gap_parser() -> str | None:
-    """Locate the ``bf_gap_parser2.exe`` C# batch binary."""
-    module_dir = Path(__file__).resolve().parent
-    candidates = [
-        module_dir / "bf_gap_parser2.exe",
-        module_dir.parent / "bf_gap_parser2.exe",
-        module_dir.parent.parent / "bf_gap_parser2.exe",
-        Path("bf_gap_parser2.exe"),
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return str(candidate)
-    for env_path in os.environ.get("PATH", "").split(os.pathsep):
-        p = Path(env_path) / "bf_gap_parser2.exe"
-        if p.exists():
-            return str(p)
-    return None
-
-
-def _parse_gap(raw: bytes, start: int, end: int) -> dict[tuple[int, int], dict[str, Any]] | None:
-    """Parse XicManagerXic objects from the gap using the C# batch parser."""
-    exe = _find_gap_parser()
-    if exe is None:
-        return None
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".gap") as tmp:
-        tmp.write(raw[start:end])
-        tmp_path = tmp.name
-
-    try:
-        result = subprocess.run(
-            ["mono", exe, tmp_path, "0"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if result.returncode != 0:
-            return None
-        objs = json.loads(result.stdout)
-        lookup: dict[tuple[int, int], dict[str, Any]] = {}
-        for obj in objs:
-            lookup[(obj["sample"], obj["compound"])] = obj["data"]
-        return lookup
-    except Exception:
-        return None
-    finally:
-        os.unlink(tmp_path)
-
 from .binaryformatter import (
-    parse_bf,
     parse_bf_with_consumed,
     parse_datetime,
     parse_double_array,
     parse_float_array,
     parse_hashtable,
-    parse_integration_parameters,
     parse_int_array,
+    parse_integration_parameters,
 )
+
 # Empirically determined for this file-format version.
 # After the "fIntegrationParameters" name tag the stream contains
 #   <1-byte null-flag> + <BinaryFormatter data>
@@ -174,7 +120,7 @@ def _parse_bf_integration_parameters(stream: io.BytesIO) -> dict[str, Any] | Non
     """Parse a BinaryFormatter ``IntegrationParameters`` from the stream."""
     start = stream.tell()
     raw = stream.getvalue()
-    result, consumed = parse_integration_parameters(raw[start:start + 1024])
+    result, consumed = parse_integration_parameters(raw, start)
     if result:
         stream.seek(start + consumed)
         return result
@@ -496,12 +442,6 @@ def _decode_multipeak(
     """Decode one MultiPeak from the iterative serialization stream."""
     raw = stream.getvalue()
     version = _read_version(stream)
-    # Local bindings – avoid repeated global/attribute lookups
-    read_name = _read_name
-    read_double = _read_double
-    read_bool = _read_bool
-    read_int = _read_int
-    skip_bf = _skip_bf_object
     p: dict[str, Any] = {
         "sample_index": sample_index,
         "compound_index": compound_index,
@@ -550,7 +490,6 @@ def _decode_multipeak(
     pos = stream.tell()
     b = stream.read(1)[0]
     stream.seek(pos)
-    is_null_tag = b >= 128
     nlen = b & 0x7F
     if nlen == len("_customPeakFields") and raw[pos + 1 : pos + 1 + nlen] == b"_customPeakFields":
         n, nl = _read_name(stream)
@@ -832,7 +771,6 @@ def read_multidata(stream: io.BytesIO) -> dict[str, Any]:
     if idx == -1:
         raise ValueError("Could not find _samples in stream")
 
-    xic_lookup = _parse_gap(raw, start, idx)
     stream.seek(idx)
 
     # _samples
@@ -842,12 +780,37 @@ def read_multidata(stream: io.BytesIO) -> dict[str, Any]:
     num_samples = 0 if nl else _read_int(stream)
     samples = [_decode_multisample(stream, i, num_compounds) for i in range(num_samples)]
 
+    # The remaining QuantMethod fields are tagged. Decode the optional auto-
+    # regression settings without instantiating serialized .NET objects.
+    auto_options = None
+    option_name = b"_multiAutoRegressionOptions"
+    option_tag = bytes([len(option_name)]) + option_name
+    option_position = raw.find(option_tag,start,idx)
+    option_error = None
+    if option_position >= 0:
+        try:
+            auto_options, _ = parse_bf_with_consumed(raw,option_position+len(option_tag))
+        except (ValueError,IndexError,struct.error) as error:
+            option_error = f"Cannot decode automatic regression options: {error}"
+
+    from .xic_gap import build_xic_index, parse_xic_blobs
+    errors = [option_error] if option_error else []
+    blobs = parse_xic_blobs(raw[start:idx], errors=errors)
+    try:
+        xic_lookup = build_xic_index(blobs, num_samples, num_compounds=num_compounds)
+    except ValueError as error:
+        errors.append(str(error))
+        xic_lookup = {}
+
     return {
         "md_version": md_version,
         "qm_version": qm_version,
         "compounds": compounds,
         "samples": samples,
         "xic_lookup": xic_lookup,
+        "xic_blobs": blobs,
+        "decode_errors": errors,
+        "auto_regression_options": auto_options,
     }
 
 

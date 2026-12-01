@@ -56,11 +56,9 @@ def _find_bf_cli() -> str | None:
 def parse_bf_with_fallback(data: bytes, offset: int = 0) -> tuple[Any, int]:
     """Parse a BinaryFormatter blob, falling back to C# ``bf_cli`` on failure.
 
-    Some .NET classes (e.g. ``XicManagerXic``) use a non-standard wire-format
-    ``BinaryTypeEnum`` mapping that the pure-Python parser cannot resolve.
-    When the pure-Python parser raises :class:`BinaryFormatterError`, this
-    function writes the bytes to a temporary file and invokes ``bf_cli.exe``
-    (compiled from ``bf_cli.cs``) via Mono.
+    This legacy, explicit helper invokes ``bf_cli.exe`` through Mono for
+    payloads unsupported by the Python parser. Active qsession readers use
+    ``parse_bf_with_consumed`` and flag failures without invoking this helper.
 
     Returns ``(object, consumed_bytes)``.  If both parsers fail, the original
     exception is re-raised.
@@ -107,9 +105,9 @@ class BinaryFormatterError(ValueError):
 # ──────────────────────────────────────────────────────────
 class _Rec:
     Header = 0x00
-    RefTypeObject = 0x01
-    ClassWithId = 0x02
-    SystemClassWithMembers = 0x03
+    ClassWithId = 0x01
+    SystemClassWithMembers = 0x02
+    ClassWithMembers = 0x03
     SystemClassWithMembersAndTypes = 0x04
     ClassWithMembersAndTypes = 0x05
     BinaryObjectString = 0x06
@@ -204,6 +202,7 @@ class _BfReader:
 
     def __init__(self, data: bytes, offset: int = 0) -> None:
         self.raw = data
+        self.start_offset = offset
         self.pos = offset
         self.objects: dict[int, Any] = {}
         self.libraries: dict[int, str] = {}
@@ -259,26 +258,29 @@ class _BfReader:
         return s
 
     def _decimal(self) -> float:
-        """.NET Decimal → float (lossy but sufficient for metadata)."""
-        lo = self._i32()
-        mid = self._i32()
-        hi = self._i32()
-        flags = self._i32()
-        sign = -1 if (flags >> 31) else 1
-        scale = (flags >> 16) & 0xFF
-        value = (hi << 64) | (mid << 32) | lo
-        return sign * value / (10 ** scale)
+        """NRBF Decimal is a length-prefixed invariant-culture string."""
+        return float(self._string())
 
     def _datetime(self) -> datetime:
-        """.NET DateTime (Int64 ticks + 2-bit kind) → Python datetime."""
-        raw = self._i64()
-        ticks = raw & 0x3FFFFFFFFFFFFFFF
-        # kind = (raw >> 62) & 0x3  # 0=unspecified, 1=UTC, 2=local
-        epoch_offset = 621355968000000000  # ticks between 0001-01-01 and 1970-01-01
-        python_ticks = ticks - epoch_offset
-        seconds = python_ticks / 10_000_000
-        microseconds = (python_ticks % 10_000_000) // 10
-        return datetime(1970, 1, 1) + timedelta(seconds=seconds, microseconds=microseconds)
+        """.NET ticks to a naive datetime, truncating sub-microsecond ticks.
+
+        Keep the existing naive-datetime API; the two kind bits are excluded
+        from tick arithmetic. Integer conversion avoids counting fractions twice.
+        """
+        ticks = self._i64() & 0x3FFFFFFFFFFFFFFF
+        return datetime(1, 1, 1) + timedelta(microseconds=ticks // 10)
+
+    def _char(self) -> str:
+        first = self.raw[self.pos]
+        length = 1 if first < 0x80 else 2 if first < 0xE0 else 3 if first < 0xF0 else 4
+        value = self.raw[self.pos:self.pos + length].decode("utf-8")
+        self.pos += length
+        return value
+
+    def _number(self, format: str, length: int):
+        value = struct.unpack_from(format, self.raw, self.pos)[0]
+        self.pos += length
+        return value
 
     def _primitive(self, ptype: int) -> Any:
         if ptype == _Prim.Boolean:
@@ -286,7 +288,7 @@ class _BfReader:
         if ptype == _Prim.Byte:
             return self._u8()
         if ptype == _Prim.Char:
-            return chr(self._i16())
+            return self._char()
         if ptype == _Prim.Decimal:
             return self._decimal()
         if ptype == _Prim.Double:
@@ -298,7 +300,7 @@ class _BfReader:
         if ptype == _Prim.Int64:
             return self._i64()
         if ptype == _Prim.SByte:
-            return struct.unpack_from("<b", self.raw, self.pos)[0]
+            return self._number("<b", 1)
         if ptype == _Prim.Single:
             return self._f32()
         if ptype == _Prim.TimeSpan:
@@ -306,11 +308,11 @@ class _BfReader:
         if ptype == _Prim.DateTime:
             return self._datetime()
         if ptype == _Prim.UInt16:
-            return struct.unpack_from("<H", self.raw, self.pos)[0]
+            return self._number("<H", 2)
         if ptype == _Prim.UInt32:
-            return struct.unpack_from("<I", self.raw, self.pos)[0]
+            return self._number("<I", 4)
         if ptype == _Prim.UInt64:
-            return struct.unpack_from("<Q", self.raw, self.pos)[0]
+            return self._number("<Q", 8)
         if ptype == _Prim.Null:
             return None
         if ptype == _Prim.String:
@@ -355,19 +357,17 @@ class _BfReader:
         if not is_system:
             library_id = self._i32()
         result: dict[str, Any] = {"__class": class_name}
-        for mname, btype, tinfo in zip(member_names, binary_types, type_infos):
-            result[mname] = self._read_member_value(btype, tinfo)
         self.objects[obj_id] = result
         self.class_info[obj_id] = {
-            "class_name": class_name,
-            "member_names": member_names,
-            "binary_types": binary_types,
-            "type_infos": type_infos,
+            "class_name": class_name, "member_names": member_names,
+            "binary_types": binary_types, "type_infos": type_infos,
             "library_id": library_id,
         }
+        for mname, btype, tinfo in zip(member_names, binary_types, type_infos):
+            result[mname] = self._read_member_value(btype, tinfo)
         return result
     def _read_class_with_id(self) -> dict[str, Any]:
-        """ClassWithId (0x02) – references a previous ClassInfo by metadata_id."""
+        """ClassWithId (0x01) – references a previous ClassInfo by metadata_id."""
         obj_id = self._i32()
         metadata_id = self._i32()
         meta = self.class_info.get(metadata_id)
@@ -376,6 +376,7 @@ class _BfReader:
                 f"ClassWithId references unknown metadata_id {metadata_id}"
             )
         result: dict[str, Any] = {"__class": meta["class_name"]}
+        self.objects[obj_id] = result
         for mname, btype, tinfo in zip(
             meta["member_names"], meta["binary_types"], meta["type_infos"]
         ):
@@ -383,30 +384,49 @@ class _BfReader:
         self.objects[obj_id] = result
         return result
 
+    def _read_array_values(self, count, read_value):
+        if count < 0:
+            raise BinaryFormatterError("Negative array length")
+        values = []
+        while len(values) < count:
+            record = self.raw[self.pos]
+            if record == _Rec.BinaryLibrary:
+                self._read_record()
+                continue
+            if record in (_Rec.ObjectNullMultiple, _Rec.ObjectNullMultiple256):
+                self.pos += 1
+                run = self._u8() if record == _Rec.ObjectNullMultiple256 else self._i32()
+                if run <= 0 or run > count-len(values):
+                    raise BinaryFormatterError("Invalid array null run")
+                values.extend([None]*run)
+            else:
+                values.append(read_value())
+        return values
+
     def _read_array_single_object(self) -> list[Any]:
         """ArraySingleObject (0x10)."""
         obj_id = self._i32()
         length = self._i32()
-        result = [self._read_record() for _ in range(length)]
+        result = self._read_array_values(length, self._read_record)
         self.objects[obj_id] = result
         return result
-    def _read_system_class_with_members(self) -> dict[str, Any]:
-        """SystemClassWithMembers (0x03) – no MemberTypeInfo; read values as records."""
+    def _read_system_class_with_members(self, is_system=True) -> dict[str, Any]:
+        """Untyped class records (0x02 system / 0x03 library-qualified)."""
         obj_id, class_name, member_count, member_names = self._read_class_info()
+        library_id = None if is_system else self._i32()
         result: dict[str, Any] = {"__class": class_name}
-        for mname in member_names:
-            result[mname] = self._read_record()
         self.objects[obj_id] = result
         self.class_info[obj_id] = {
-            "class_name": class_name,
-            "member_names": member_names,
-            "binary_types": [],
-            "type_infos": [],
-            "library_id": None,
+            "class_name": class_name, "member_names": member_names,
+            "binary_types": [_BType.Object]*member_count,
+            "type_infos": [None]*member_count, "library_id": library_id,
         }
+        for mname in member_names:
+            result[mname] = self._read_record()
         return result
+
     def _read_member_value(self, btype: int, tinfo: Any) -> Any:
-        # For non-primitive types, ObjectNull (0x01),
+        # For non-primitive types, ObjectNull (0x0A),
         # MemberPrimitiveTyped (0x08), and MemberReference (0x09)
         # markers may appear before the actual value.
         # Primitive types skip marker checks to avoid false positives
@@ -454,7 +474,7 @@ class _BfReader:
         if rec == _Rec.MemberReference:
             self.pos += 1
             ref_id = self._i32()
-            return self.objects.get(ref_id)
+            return self.objects.get(ref_id, _Ref(ref_id))
         # Inline record (e.g. ClassWithMembersAndTypes for StringBuilder)
         return self._read_record()
 
@@ -504,7 +524,13 @@ class _BfReader:
         _array_type = self._u8()  # BinaryArrayTypeEnum (unused by reader)
         rank = self._i32()
         lengths = [self._i32() for _ in range(rank)]
-        # LowerBounds are optional; skip them (always zero for 1-D arrays).
+        if rank < 1 or any(length < 0 for length in lengths):
+            raise BinaryFormatterError("Invalid binary-array dimensions")
+        if _array_type in (3,4,5):
+            for _ in range(rank):
+                self._i32()  # Explicit lower bounds do not change flattened values.
+        elif _array_type not in (0,1,2):
+            raise BinaryFormatterError("Unknown binary-array layout")
 
         # Element type: BinaryTypeEnum byte followed by additional info.
         element_bt = self._u8()
@@ -520,16 +546,12 @@ class _BfReader:
         for ln in lengths:
             total_length *= ln
 
-        result: list[Any] = []
-        for _ in range(total_length):
-            if element_bt == _BType.Primitive:
-                result.append(self._primitive(element_info))
-            elif element_bt in (_BType.Class, _BType.SystemClass, _BType.Object):
-                result.append(self._read_record())
-            elif element_bt == _BType.String:
-                result.append(self._read_string_value())
-            else:
-                result.append(self._read_record())
+        if total_length < 0:
+            raise BinaryFormatterError("Negative array length")
+        if element_bt == _BType.Primitive:
+            result = [self._primitive(element_info) for _ in range(total_length)]
+        else:
+            result = self._read_array_values(total_length, self._read_string_value if element_bt == _BType.String else self._read_record)
 
         self.objects[obj_id] = result
         return result
@@ -613,6 +635,8 @@ class _BfReader:
             return self._read_class_with_id()
         if rec == _Rec.SystemClassWithMembers:
             return self._read_system_class_with_members()
+        if rec == _Rec.ClassWithMembers:
+            return self._read_system_class_with_members(is_system=False)
         if rec == _Rec.BinaryObjectString:
             return self._read_binary_object_string()
 
@@ -622,9 +646,9 @@ class _BfReader:
 
         if rec == _Rec.MemberReference:
             ref_id = self._i32()
-            return self.objects.get(ref_id)
+            return self.objects.get(ref_id, _Ref(ref_id))
 
-        if rec == _Rec.ObjectNull or rec == 0x01:
+        if rec == _Rec.ObjectNull:
             return None
 
         if rec == _Rec.MessageEnd:
@@ -662,7 +686,7 @@ class _BfReader:
     def _read_array_single_string(self) -> list[str | None]:
         obj_id = self._i32()
         length = self._i32()
-        result = [self._read_string_value() for _ in range(length)]
+        result = self._read_array_values(length, self._read_string_value)
         self.objects[obj_id] = result
         return result
     def parse(self) -> Any:
@@ -681,7 +705,7 @@ class _BfReader:
         return result
     @property
     def bytes_consumed(self) -> int:
-        return self.pos
+        return self.pos - self.start_offset
 # Public API
 # ═══════════════════════════════════════════════════════════
 

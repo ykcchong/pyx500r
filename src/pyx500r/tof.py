@@ -374,42 +374,37 @@ def compress_tof(
         The compressed TOF record suitable for writing into a ``.wiff.scan``
         file (prefixed with the ``0x4C`` data-offset header if needed).
     """
-    if not bins:
+    from operator import index
+
+    step = index(number_of_time_bins_to_sum)
+    threshold = index(threshold)
+    if step <= 0 or step > 0x7fffffff:
+        raise ValueError("number_of_time_bins_to_sum must be a positive int32")
+    if len(bins) != len(intensities):
+        raise ValueError("bins and intensities must have equal lengths")
+    if not len(bins):
         return b""
-
-    # Filter by threshold
-    pairs = [(b, v) for b, v in zip(bins, intensities) if v > threshold]
-    if not pairs:
-        return b""
-
-    out: list[int] = []
-
-    # Fixed-bin marker (-1 as little-endian uint32 = FF FF FF FF)
-    out.extend([0xFF, 0xFF, 0xFF, 0xFF])
-
-    # Starting bin: first bin minus one step (the DLL stores bin - binSize)
-    start_bin = pairs[0][0] - number_of_time_bins_to_sum
-    out.extend(struct.pack("<I", start_bin & 0xFFFFFFFF))
-
-    # Leading zero marker (the DLL always adds a 0x00 byte = "zero zeros")
-    out.append(0x00)
-
-    prev_bin = pairs[0][0]
-
-    for bin_num, intensity in pairs:
-        # Emit zero-run if there's a gap
-        if bin_num != prev_bin:
-            gaps = (bin_num - prev_bin) // number_of_time_bins_to_sum - 1
-            if gaps > 0:
-                _emit_value(out, gaps, is_zero_run=True)
-
-        prev_bin = bin_num
+    bins = [index(value) for value in bins]
+    intensities = [index(value) for value in intensities]
+    if any(value < 0 or value > 0x7fffffff for value in intensities):
+        raise ValueError("intensities must be nonnegative int32 values")
+    if any(value < 0 or value > 0x7fffffff for value in bins):
+        raise ValueError("bins must be nonnegative int32 values")
+    if any(right <= left or (right - left) % step for left, right in zip(bins, bins[1:])):
+        raise ValueError("bins must increase by multiples of the bin step")
+    previous = bins[0] - step
+    out = list(b"\xff" * 4 + struct.pack("<i", previous))
+    out.append(0)
+    for bin_num, intensity in zip(bins, intensities):
+        if intensity <= threshold:
+            continue
+        gap = (bin_num - previous) // step - 1
+        if gap:
+            _emit_value(out, gap, is_zero_run=True)
         _emit_value(out, intensity, is_zero_run=False)
-
-    # Pad to 4-byte boundary with 0xFF stop markers
-    padding = (4 - (len(out) % 4)) % 4
-    out.extend([0xFF] * padding)
-
+        previous = bin_num
+    # The reference always appends at least one terminator, even when aligned.
+    out.extend([0xff] * (4 - len(out) % 4))
     return bytes(out)
 
 
@@ -472,110 +467,83 @@ class MassRange:
         self.scale_factor = scale_factor
 
 
-def decompress_quad(stream: bytes) -> tuple[list[float], list[float]]:
-    """Decompress a quadrupole spectrum from its compressed byte stream.
+def decompress_quad(
+    stream: bytes, dwell_times: list[float] | None = None,
+) -> tuple[list[float], list[float]]:
+    """Decode the SCIEX quadrupole nibble stream, removing zero intensities.
 
-    Returns ``(mz, intensities)`` with zero-intensity points removed.
-
-    The format is:
-    1. uint32: number of mass ranges
-    2. For each range: 4 x double (start, stop, step, scale)
-    3. uint32: total number of data points
-    4. RLE-encoded intensity values with bin-skip control bytes
+    Four reserved bytes precede the range count, range descriptors (four
+    float64 values each), and nonzero point count. Optional per-range dwell
+    times in milliseconds replace stored scaling with counts per second.
+    Invalid headers/tokens raise ValueError rather than returning plausible
+    empty data. This low-level codec does not identify a WIFF2 scan's format.
     """
-    pos = 0
+    import math
 
-    def read_int() -> int:
-        nonlocal pos
-        val = struct.unpack_from("<I", stream, pos)[0]
-        pos += 4
-        return val
-
-    def read_double() -> float:
-        nonlocal pos
-        val = struct.unpack_from("<d", stream, pos)[0]
-        pos += 8
-        return val
-
-    # Read mass ranges
-    num_ranges = read_int()
-    ranges: list[MassRange] = []
+    if len(stream) < 12:
+        raise ValueError("Truncated quadrupole header")
+    num_ranges = struct.unpack_from("<i", stream, 4)[0]
+    if num_ranges < 0 or num_ranges > (len(stream) - 12) // 32:
+        raise ValueError("Invalid quadrupole range count")
+    ranges = []
+    pos = 8
     for _ in range(num_ranges):
-        ranges.append(MassRange(read_double(), read_double(), read_double(), read_double()))
-
-    if not ranges:
-        return [], []
-
-    # Read total point count
-    total_points = read_int()
-
-    # Decompress data points
-    mz_out: list[float] = []
-    int_out: list[float] = []
-
-    current_range_idx = 0
-    bin_number = 0
-    points_written = 0
-    flag = True  # alternates between reading header byte and data byte
-
-    while pos < len(stream) and points_written < total_points:
-        if flag:
-            # Header byte: bits 7-5 = count (0-7), bit 7 indicates sign
-            header = stream[pos] & 0xFF
-            count = (header & 0x70) >> 4
-            is_data = ((header & 0x80) == 0)  # bit 7 clear = data point
-            pos += 1
-
-            if count == 0:
-                # Need to read more — this is a continuation
-                continue
-            flag = False
-        else:
-            # Data byte
-            control = stream[pos] & 0xFF
-            count = control & 0x07
-            is_data = ((control & 0x08) == 0)
-            pos += 1
-            flag = True
-
-        if pos >= len(stream) or points_written >= total_points:
-            break
-
-        # Read value
-        if count == 0:
-            value = stream[pos] & 0xFF
-            pos += 1
+        values = struct.unpack_from("<4d", stream, pos)
+        if not all(math.isfinite(v) for v in values) or any(v < 0 for v in values[:3]):
+            raise ValueError("Invalid quadrupole range")
+        ranges.append(MassRange(*values))
+        pos += 32
+    total_points = struct.unpack_from("<i", stream, pos)[0]
+    pos += 4
+    if total_points < 0 or (total_points and not ranges):
+        raise ValueError("Invalid quadrupole point count")
+    if dwell_times is not None:
+        if len(dwell_times) != num_ranges or any(not math.isfinite(d) or d <= 0 for d in dwell_times):
+            raise ValueError("Expected one positive dwell time per range")
+    x, y = [], []
+    bin_number = range_index = 0
+    high = True
+    while pos < len(stream) and len(x) < total_points:
+        control = stream[pos]
+        if high:
+            value, is_data = (control & 0x70) >> 4, not (control & 0x80)
             if value == 0:
-                value = read_int()
-        else:
-            value = count
-
-        if pos >= len(stream) or points_written >= total_points:
-            break
-
-        if is_data:
-            step_mass = ranges[0].step_mass
-            start_mass = ranges[0].start_mass
-            mass_mz = (bin_number * step_mass + start_mass) / 1000.0
-
-            if value == 0:
-                # Zero intensity — skip
-                pass
+                pos += 1
             else:
-                if current_range_idx < len(ranges) - 1 and (bin_number * step_mass + start_mass) > ranges[current_range_idx + 1].start_mass:
-                    current_range_idx += 1
-                scale = ranges[current_range_idx].scale_factor
-                intensity = float(value) * scale
-                mz_out.append(mass_mz)
-                int_out.append(intensity)
-                points_written += 1
-
+                high = False
+        else:
+            value, is_data = control & 7, not (control & 8)
+            pos += 1
+            high = True
+        if value == 0:
+            if pos >= len(stream):
+                raise ValueError("Truncated quadrupole token")
+            value = stream[pos]
+            pos += 1
+            if value == 0:
+                if pos + 4 > len(stream):
+                    raise ValueError("Truncated extended quadrupole token")
+                value = struct.unpack_from("<i", stream, pos)[0]
+                pos += 4
+                if value < 0:
+                    raise ValueError("Negative quadrupole token")
+        # The vendor requires a remaining byte after a token (padding counts).
+        if pos >= len(stream):
+            break
+        if is_data:
+            mass = (bin_number * ranges[0].step_mass + ranges[0].start_mass) & 0xffffffff
+            if range_index < len(ranges) - 1 and mass > ranges[range_index + 1].start_mass:
+                range_index += 1
+            if value:
+                scale = ranges[range_index].scale_factor if dwell_times is None else 1000.0 / dwell_times[range_index]
+                x.append(mass / 1000.0)
+                y.append(value * scale)
             bin_number += 1
         else:
-            # Skip bins
-            bin_number += count
-
-    return mz_out, int_out
+            bin_number += value
+    if len(x) != total_points:
+        raise ValueError(f"Truncated quadrupole data: expected {total_points} points, decoded {len(x)}")
+    return x, y
 
 
 # --------------------------------------------------------------------------- #
@@ -603,31 +571,43 @@ def decompress_zero_width(
     Returns
     ``(transition_index, intensities)``.
     """
+    from operator import index
+    import math
+    number_of_transitions = index(number_of_transitions)
+    if number_of_transitions < 0:
+        raise ValueError("number_of_transitions must be nonnegative")
+    if len(stream) % 4:
+        raise ValueError("Truncated zero-width float32 payload")
     if not stream or len(stream) < 4:
         return ([i for i in range(number_of_transitions)] if include_zero_intensity else [],
                 [0.0] * number_of_transitions if include_zero_intensity else [])
 
     import numpy as np
 
-    vals = np.frombuffer(stream, dtype=np.float32)[1:]  # skip header float
+    vals = np.frombuffer(stream, dtype="<f4")[1:]  # skip header float
 
     if include_zero_intensity:
         y_values = [0.0] * number_of_transitions
         x_values = [float(i) for i in range(number_of_transitions)]
         idx = 0
         for val in vals:
+            if not math.isfinite(val):
+                raise ValueError("Nonfinite zero-width value")
             if val < 0.0:
                 idx += int(-val)
             else:
-                if idx < number_of_transitions:
-                    y_values[idx] = float(val)
-                    idx += 1
+                if idx >= number_of_transitions:
+                    raise ValueError("Zero-width value exceeds the transition count")
+                y_values[idx] = float(val)
+                idx += 1
         return x_values, y_values
     else:
         x_values: list[float] = []
         y_values: list[float] = []
         idx = 0
         for val in vals:
+            if not math.isfinite(val):
+                raise ValueError("Nonfinite zero-width value")
             if val < 0.0:
                 idx += int(-val)
             else:
@@ -650,11 +630,13 @@ def mass_to_time(
 ) -> int:
     """Convert m/z to TOF time bin.
 
-    ``bin = round((sqrt(mass) / slope + delay) / resolution)``
+    ``bin = round((sqrt(mass) / slope + delay) / resolution + 0.5)``
+
+    Matches the reference Convert.ToInt32 rounding (ties to even).
 
     This is the inverse of :func:`time_to_mass`.
     """
-    return int((sqrt(mass) / slope + delay) / resolution + 0.5)
+    return round((sqrt(mass) / slope + delay) / resolution + 0.5)
 
 
 def time_to_mass(

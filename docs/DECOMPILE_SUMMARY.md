@@ -1,5 +1,11 @@
 # Clearcore2 DLL Decompile Summary
 
+> Centroiding audit (2026-10-31): the pipeline is derived from the C# classes,
+> but the Python centroid weighting, intensity output and preprocessing differ
+> from the original implementation in the initial port. These discrepancies
+> have now been corrected.
+> The historical completion statements below do not establish vendor equivalence.
+
 Decompiled with dnSpy.Console from `f:\dnspy\dnspy.console` on 2026-06-04.
 Output: `decompiled/` (945 C# files across 17 assemblies).
 
@@ -192,3 +198,16 @@ Two implementations with identical API:
 - Positive = intensity at current transition
 - Negative = skip N transitions
 - First float is a header (skipped)
+
+
+The full artifact inventory (2026-11-01) finds 1,230 managed files / 326
+case-insensitive assembly identities. It includes MathDataClasses and SignalFinder
+under LibraryView_Framework, which vendor-only inventory missed. Four recovered
+processing assemblies yielded 193 C# files; Sciex.Data.XYData yielded seven more.
+Generated sources and reference symlinks remain outside this repository.
+
+QuantLibrary v3.1 automatic calibration and SignalProcessing v3.0 SignalFinder
+model/profiling execute unmodified under Mono. Full MQL parameter construction
+fails on missing AuditLog.Contracts; OFX.Presentation is another missing direct
+QuantLibrary reference. These application dependencies do not block testing the
+accessible numerical kernels.

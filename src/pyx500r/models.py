@@ -7,9 +7,52 @@ surface.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class ReadIssue:
+    """A recoverable read diagnostic, attached to results and collected by the reader."""
+    code: str
+    message: str
+    severity: str = "error"
+    sample_index: int | None = None
+    experiment_index: int | None = None
+    cycle_index: int | None = None
+    record_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ScanAcquisitionMetadata:
+    """Stored acquisition values; zero is preserved and missing columns are None."""
+    scan_index: int | None = None
+    tic: float | None = None
+    base_peak_intensity: float | None = None
+    precursor_charge: int | None = None
+    collision_energy: float | None = None
+    second_precursor_mz: float | None = None
+    second_precursor_charge: int | None = None
+    mass_range_start: float | None = None
+    mass_range_stop: float | None = None
+    mass_range_step: float | None = None
+    mass_range_dwell: float | None = None
+    ramp_value: float | None = None
+    calibration_slope: float | None = None
+    calibration_delay: float | None = None
+    tdc_resolution: float | None = None
+    compressed_size: int | None = None
+    compressed_offset: int | None = None
+
+
+def _read_status(issues, point_count):
+    if any(issue.severity == "error" for issue in issues):
+        return "partial" if point_count else "error"
+    if issues:
+        return "warning"
+    return "ok" if point_count else "empty"
+
 
 @dataclass(frozen=True, slots=True)
 class SampleInfo:
@@ -18,6 +61,7 @@ class SampleInfo:
     name: str
     source: str
     start_timestamp: str | None
+    stored_metadata: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +72,7 @@ class ExperimentInfo:
     ms_level: int
     polarity: str
     cycle_count: int
+    stored_metadata: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +81,15 @@ class Chromatogram:
     intensities: list[float]
     experiment_index: int | None = None
     ms_level: int | None = None
+    issues: tuple[ReadIssue, ...] = ()
+
+    @property
+    def has_errors(self) -> bool:
+        return any(issue.severity == "error" for issue in self.issues)
+
+    @property
+    def read_status(self) -> str:
+        return _read_status(self.issues, len(self.times))
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +101,7 @@ class InstrumentInfo:
     model_name: str | None
     serial_number: str | None
     is_mass_spectrometer: bool
+    stored_metadata: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +119,17 @@ class SpectrumMetadata:
     isolation_lower_offset: float | None = None
     isolation_upper_offset: float | None = None
 
+    acquisition: ScanAcquisitionMetadata | None = None
+    issues: tuple[ReadIssue, ...] = ()
+
+    @property
+    def has_errors(self) -> bool:
+        return any(issue.severity == "error" for issue in self.issues)
+
+    @property
+    def read_status(self) -> str:
+        return _read_status(self.issues, self.point_count)
+
 
 @dataclass(frozen=True, slots=True)
 class SpectrumData:
@@ -78,6 +144,17 @@ class SpectrumData:
     isolation_target_mz: float | None = None
     isolation_lower_offset: float | None = None
     isolation_upper_offset: float | None = None
+
+    acquisition: ScanAcquisitionMetadata | None = None
+    issues: tuple[ReadIssue, ...] = ()
+
+    @property
+    def has_errors(self) -> bool:
+        return any(issue.severity == "error" for issue in self.issues)
+
+    @property
+    def read_status(self) -> str:
+        return _read_status(self.issues, len(self.mz))
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +181,16 @@ class XicChromatogram:
     mz_lower: float
     mz_upper: float
     status: int
+
+    issues: tuple[ReadIssue, ...] = ()
+
+    @property
+    def has_errors(self) -> bool:
+        return any(issue.severity == "error" for issue in self.issues)
+
+    @property
+    def read_status(self) -> str:
+        return _read_status(self.issues, len(self.times))
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +228,7 @@ class CompoundInfo:
     summed_compounds: list[int] | None = None
     extraction_values1: list[float] | None = None
     extraction_values2: list[float] | None = None
+    index: int | None = None
 @dataclass(frozen=True, slots=True)
 class QuantSampleInfo:
     """Sample metadata from a qsession RTParts quantitation results table."""

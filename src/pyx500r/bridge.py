@@ -149,9 +149,8 @@ class WiffQSessionBridge:
             sample_key = self._qs.list_samples()[sample_index].sample_name
         except (IndexError, RuntimeError):
             pass
-        times, intensities = [], []
-        for cycle in range(len(cycle_times)):
-            t = cycle_times[cycle]
+        times, intensities, issues = [], [], []
+        for cycle, t in zip(wiff.get_cycle_indices(wiff_sample_idx, window.experiment), cycle_times):
             if rt_start is not None and t < rt_start: continue
             if rt_end is not None and t > rt_end: continue
             try:
@@ -160,6 +159,7 @@ class WiffQSessionBridge:
             except Exception:
                 continue
             if spec is None or spec.mz is None or spec.intensities is None: continue
+            issues.extend(spec.issues)
             mz_arr = np.asarray(spec.mz)
             int_arr = np.asarray(spec.intensities)
             if mz_arr.size == 0:
@@ -176,6 +176,7 @@ class WiffQSessionBridge:
             mz_lower=mz_lo,
             mz_upper=mz_hi,
             status=0,
+            issues=tuple(issues),
         )
 
     # ── unified access ──────────────────────────────────────────────

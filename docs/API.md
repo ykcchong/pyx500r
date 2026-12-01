@@ -40,8 +40,7 @@ conda activate pyx500r
 pip install -e .            # core reader + numba/numpy JIT acceleration
 pip install -e .[cli]       # + tqdm for CLI progress bars
 pip install -e .[server]    # + FastAPI/Uvicorn example apps
-pip install -e .[gui]       # + matplotlib/pyteomics native GUI
-pip install -e .[all]       # CLI + server + GUI optional dependencies
+pip install -e .[all]       # CLI + server optional dependencies (GUI dependencies are in base)
 pip install -e .[dev]       # + pytest
 ```
 
@@ -108,7 +107,8 @@ finally:
 `WiffReader(wiff_path, password=WIFF2_PASSWORD)`
 
 Raises `ValueError` if the suffix is not `.wiff2`, `FileNotFoundError` if the
-`.wiff2` or its `.wiff.scan` companion is missing.
+`.wiff2` is missing. A missing companion is recorded in `read_issues` and
+metadata remains available; nonempty scan reads return flagged results.
 
 ### Method reference
 
@@ -124,11 +124,18 @@ Raises `ValueError` if the suffix is not `.wiff2`, `FileNotFoundError` if the
 | `get_sample_tic(sample_index=0)` | `Chromatogram` | Merged across experiments |
 | `get_cycle_times(sample_index=0, experiment_index=0)` | `list[float]` | RT per cycle (cached) |
 | `get_spectrum(...)` | `SpectrumData` | See below |
-| `get_spectrum_metadata(...)` | `SpectrumMetadata` | Cheap — no m/z calibration |
+| `get_spectrum_metadata(...)` | `SpectrumMetadata` | Validates the record; caches point count |
 | `iter_spectra(...)` | `Iterator[SpectrumData]` | Auto-prefetches |
 | `prefetch_experiment(sample_index=0, experiment_index=None)` | `None` | Bulk-load scan rows |
 | `clear_prefetch()` | `None` | Free the prefetch cache |
 | `close()` | `None` | Closes the in-memory DB |
+
+`get_cycle_indices` returns actual stored IDs, aligned with cycle times.
+`export_metadata(path=None, include_blobs=False)` returns/writes all stored user
+tables and schema. `get_stored_scan_metadata(...)` returns all columns for one
+scan. Samples/experiments/instruments have `stored_metadata`; spectrum models
+have typed `acquisition` values and structured `issues`. Inspect `read_status`
+and `reader.read_issues` to distinguish damaged scans from normal emptiness.
 
 ### Samples, experiments, instruments
 
@@ -172,8 +179,8 @@ spec.isolation_target_mz / isolation_lower_offset / isolation_upper_offset
 > ⚠️ The field is **`intensities`** (plural). There is no `.intensity` and no
 > `.mz is None` sentinel — an empty spectrum yields a length-0 sequence.
 
-Metadata-only access skips the per-point quadratic m/z calibration and is
-markedly cheaper for large profile scans:
+Metadata access validates the record and computes its point count, then caches
+that count. It returns metadata and diagnostics without retaining spectral arrays:
 
 ```python
 meta = reader.get_spectrum_metadata(0, 0, 51)   # SpectrumMetadata
@@ -503,13 +510,33 @@ from pyx500r import centroid_spectrum
 cmz, cints = centroid_spectrum(
     mz, intensities,
     centroid_percentage=50.0,
+    intensity_mode="height",  # default; also "area" or "legacy_sum"
+    step_size=0.001,          # explicit spacing for a uniform profile
     return_arrays=True,
 )
 ```
 
-`centroid_spectrum` dispatches to a numba kernel when available, else a
-NumPy/pure-Python fallback that is bit-compatible. Helpers `add_framing_zeros`,
-`moving_average_smooth`, and the `Peak` dataclass are also exported.
+The SCIEX-derived method is the default. Its compiled and fallback paths share
+one algorithm, including framing zeros, smoothing, region assignment and
+threshold-subtracted smoothed centroid weights. Default intensities are peak
+heights; `area` is integrated original-profile area. `legacy_sum` retains the
+previous intensity definition with corrected positions and boundaries.
+
+For acquisitions, use `reader.get_spectrum(..., centroid=True)` or
+`reader.centroid_spectrum(profile)` so the actual TOF calibration and bin summing
+are supplied. Bare arrays without an explicit step or calibration estimate
+spacing from neighboring points; they cannot establish acquisition equivalence.
+The array API accepts `calibration=TofCalibration(...)` together with
+`number_of_time_bins_to_sum=4` instead of `step_size`.
+
+`method="mzmine"` selects the optional MIT-derived FWHM midpoint detector, with
+apex height and an absolute `noise_level` cutoff. It uses framing zeros, but
+has different peak detection semantics. It does not support SCIEX percentage,
+baseline or alternative intensity settings. In `get_spectrum`, select it with
+`centroid=True, centroid_method="mzmine", noise_level=...`.
+
+Helpers `add_framing_zeros`, `moving_average_smooth` and the `Peak` dataclass
+remain exported.
 
 ---
 
@@ -737,7 +764,7 @@ Measured on the bundled 156k-point reference acquisition (`numba` installed):
 |-----------|------|-------|
 | `open_wiff2` (decrypt + in-memory SQLite) | ~5 ms | per file |
 | `get_spectrum` (dense, 156k points) | ~6 ms | JIT TOF decode + calibration |
-| `get_spectrum_metadata` (point count only) | ~3 ms | skips m/z calibration |
+| `get_spectrum_metadata` (point count) | not rebenchmarked | validates data; caches count |
 | Open `.qsession` + full load (2,471 cmpds / 4,942 peaks) | ~4 s | one-time; cached after |
 | Parse XIC gap (4,942 blobs) | ~0.7 s | via `nrbf` |
 
@@ -775,7 +802,7 @@ Every CLI `main(argv=None) -> int` is importable and testable.
 | Raised by | Exception | When |
 |-----------|-----------|------|
 | `WiffReader.__init__` | `ValueError` | non-`.wiff2` suffix |
-| `WiffReader.__init__` | `FileNotFoundError` | missing `.wiff2` or `.wiff.scan` |
+| `WiffReader.__init__` | `FileNotFoundError` | missing `.wiff2`; missing companion is flagged |
 | `WiffReader.get_spectrum` / `_scan_item` | `IndexError` | sample/experiment/cycle out of range |
 | `QSessionReader.__init__` | `ValueError` | non-`.qsession` suffix |
 | `QSessionReader.__init__` | `OSError` | cannot decrypt with any known page size |
@@ -794,3 +821,57 @@ Every CLI `main(argv=None) -> int` is importable and testable.
 - [`examples/server/`](../examples/server/) — runnable reference FastAPI app
 - [`QSESSION_DATA_MODEL.md`](./QSESSION_DATA_MODEL.md) — qsession internals
 - [`LBP_FORMAT.md`](./LBP_FORMAT.md) — LibraryView `.lbp` format
+
+
+## Additional reader and recalculation APIs
+
+The following APIs expose peak integration, calibration models, weighting and
+batch concentration recalculation.
+
+```python
+# Inclusive bounds: stored cycle IDs, and times in minutes.
+for spectrum in reader.iter_spectra(
+    sample_index=0, experiment_index=0,
+    cycle_range=(7, 101), time_range=(1.0, 4.0),
+    centroid=True, framing_zeros=1,
+):
+    print(spectrum.cycle_index, spectrum.read_status)
+
+bpc = reader.get_experiment_bpc()
+xics = reader.get_scan_xics([(100.0, 100.02), (200.0, 200.02)], time_range=(1.0, 4.0))
+xic = reader.get_xic(100.0, 100.02)
+
+with reader.open_timeseries() as devices:
+    for channel in devices.list_channels():
+        trace = devices.get_channel(channel.trace_id, sample_id=channel.sample_id,
+                                    trace_type=channel.trace_type)
+        print(channel.units, trace.times, trace.issues)
+
+# QSessionReader and TimeSeriesReader also provide lossless table exports.
+session.export_metadata("session-metadata.json", include_blobs=True)
+```
+
+XIC sums use decoded profile counts and retain per-scan diagnostics. Stored
+sidecar sample IDs are not inferred to be WIFF2 sample IDs. Scalar sidecar storage
+format 1/version 1 is supported; other formats are flagged. `Chromatogram` and
+`XicChromatogram` expose `issues`, `has_errors` and `read_status`.
+
+`CompoundInfo.index` is the stored compound index (V1 list position or V2
+PeakIndex). V2 result matrix rows follow `list_samples()` and columns follow
+`list_compounds()`, even when IDs are sparse. Missing cells are `None`.
+
+
+Quantitation additionally exposes `integrate_method()` for supported stored-method
+replay, `fit_with_outlier_exclusion()` and `fit_automatic_calibration()` for
+reference-derived calibration selection, and `AutoRegressionOptions` for its
+limits/policy. `recalculate_compound(integration="method")` uses stored settings;
+automatic regression options may be overridden explicitly. Integrated areas stay
+in intensity × x-axis units, with `area_scale_factor` reporting their workflow
+conversion separately. `QuantitationBatch` records retained/excluded calibrator
+sample IDs and optional `calibration_selection` details.
+
+`signal_moving_average`, `relative_noise`, `denoise_signal`, `adaptive_denoise`
+and `smooth_quantitation_trace` expose recovered signal-processing routines.
+`quantitation_noise` and `default_noise_regions` cover QuantLibrary's seven noise
+modes and region defaults. These are distinct from SignalFinder model fitting,
+which remains unported.

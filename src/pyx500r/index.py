@@ -91,8 +91,8 @@ def build_precursor_index(wiff_path: Path) -> PrecursorIndex:
     valid precursor mass, and returns a sorted index.
     """
     raw_db = decrypt_database(wiff_path, WIFF2_PASSWORD)
-    conn = sqlite3.connect(":memory:")
-    conn.deserialize(raw_db)
+    from ._sqlite import connect_snapshot
+    conn = connect_snapshot(raw_db)
     conn.row_factory = sqlite3.Row
 
     # MS level is in experimentRunInfo, not scanItems. We fetch all scans with
@@ -104,10 +104,11 @@ def build_precursor_index(wiff_path: Path) -> PrecursorIndex:
         "ORDER BY precursorMass"
     ).fetchall()
 
+    sample_indices = dict(conn.execute("SELECT sample_id, sample_index FROM sample"))
     precursor_mz = np.array([float(r["precursorMass"]) for r in rows], dtype=np.float64)
     retention_times = np.array([float(r["retentionTime"]) for r in rows], dtype=np.float64)
     indices = [
-        (0, int(r["experiment_index"]), int(r["cycleIndex"]))
+        (int(sample_indices[r["sample_id"]]), int(r["experiment_index"]), int(r["cycleIndex"]))
         for r in rows
     ]
 

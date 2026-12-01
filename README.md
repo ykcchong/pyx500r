@@ -99,11 +99,34 @@ python -m pytest -q
 ```
 
 The committed test suite is **data-free** and runs without any mass-spectrometry
-files. Tests that exercise real `.wiff2` / `.qsession` / LibraryView data are not
-part of this repository — no MS data is shipped here. If you have your own files,
+files. Real `.wiff2` / `.qsession` reference checks are optional and skipped by
+default; no MS data or LibraryView databases are shipped here. If you have your own files,
 place them under a local (git-ignored) `data/` directory; the example apps and a
 local test harness can then point at them via environment variables
 (`PYX500R_DATA_ROOT`, `PYX500R_LIBRARY_DB`).
+
+Vendor-reference tests can additionally compare the Python implementation
+against locally installed, unmodified SCIEX assemblies. These tests are skipped
+unless explicitly enabled.
+
+Centroiding now defaults to vendor-style **peak height**, with corrected
+calibration-aware peak positions. The API reference documents intensity modes
+and the optional MZmine method.
+
+Stored WIFF2 metadata can be exported with
+`x500r metadata acquisition.wiff2 -o metadata.json --validate-scans`.
+Damaged scans carry structured issues while iteration continues over actual
+stored cycle IDs.
+
+## Reader and quantitation parity
+
+The library now exposes acquisition XIC/BPC extraction, filtered/framed spectrum
+iteration, scalar device sidecars, and explicit peak/concentration recalculation.
+Manual/MQL integration, all nine regression models, automatic calibration/outlier
+selection, denoising and noise calculations have original-DLL tests. Stored-method
+replay reproduces peak presence and valid-peak area/height/noise in the local session.
+**Full SCIEX OS quantitation parity is not yet achieved**; Python SignalFinder
+fitting and complete correction/batch workflows remain unsupported.
 
 ## License
 

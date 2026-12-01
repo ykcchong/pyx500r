@@ -1,27 +1,18 @@
-"""Centroiding dispatcher for SCIEX WIFF2 data.
+"""SCIEX-derived centroiding, with an optional independent MZmine method.
 
-This module re-exports the fastest available implementation:
-
-* When **numba** is installed, the monolithic JIT-compiled kernel from
-  :mod:`pyx500r.centroid_new` is used (~25 ms per dense spectrum).
-* Otherwise, the pure-Python + NumPy fallback from
-  :mod:`pyx500r.centroid_fallback` is used (~400 ms per dense spectrum).
-
-All public symbols (``Peak``, ``add_framing_zeros``, ``moving_average_smooth``,
-``centroid_spectrum``) are always available regardless of numba status.
+The default output is vendor-style peak height. Pass intensity_mode="area" for
+integrated original-profile area, or "legacy_sum" for the previous intensity
+definition. Acquisition callers should use WiffReader.centroid_spectrum or
+get_spectrum(centroid=True), which supply the actual TOF sampling calibration.
 """
 
-from __future__ import annotations
+from .centroid_fallback import Peak as Peak
+from .centroid_fallback import add_framing_zeros as add_framing_zeros
+from .centroid_fallback import moving_average_smooth as moving_average_smooth
 
-# Public symbols from the fallback module (always available)
-from .centroid_fallback import (
-    Peak,
-    add_framing_zeros,
-    moving_average_smooth,
-)
-
-# Fast path: monolithic numba kernel
 try:
-    from .centroid_new import centroid_spectrum
-except Exception:  # pragma: no cover
-    from .centroid_fallback import centroid_spectrum
+    from .centroid_new import centroid_spectrum as centroid_spectrum
+except ImportError:  # pragma: no cover - optional acceleration
+    from .centroid_fallback import centroid_spectrum as centroid_spectrum
+
+__all__ = ["Peak", "add_framing_zeros", "moving_average_smooth", "centroid_spectrum"]

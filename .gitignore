@@ -96,3 +96,7 @@ libview*.sqlite
 # Backup from refactoring
 src_backup/
 examples/
+
+# Local research notes for agent-assisted development
+/docs/agent-notes/
+/AGENTS.md

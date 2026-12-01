@@ -5,7 +5,7 @@ Provides:
 * Extract and display extracted ion chromatograms (XIC) from TOF-MS data
   by specifying a target m/z and tolerance.  The MS1 experiment is
   auto-selected — no manual experiment picking required.
-* Input a chemical formula and adduct (H+/Na+/NH4+) to calculate the
+* Input a chemical formula and adduct/ionization to calculate the
   monoisotopic m/z automatically (requires ``pyteomics``).
 * Automatically find all MS/MS (TOFMSMS) spectra whose precursor m/z
   matches the target within tolerance, and display their stick spectra.
@@ -22,6 +22,7 @@ Dependencies: ``matplotlib``.  Optional: ``pyteomics`` for formula mass calculat
 from __future__ import annotations
 
 import csv
+import heapq
 import json
 import queue
 import re
@@ -55,16 +56,45 @@ except ImportError:
     _pyteomics_mass = None  # type: ignore[assignment]
     _HAS_PYTEOMICS = False
 
-# Known adducts for positive-ion mode
+# Known adducts/ionizations for positive and negative ion modes.
 _ADDUCTS = {
-    "H+":     {"formula": "H+",    "charge": 1, "composition": {"H": 1}},
-    "Na+":    {"formula": "Na+",   "charge": 1, "composition": {"Na": 1}},
-    "NH4+":   {"formula": "NH4+",  "charge": 1, "composition": {"N": 1, "H": 4}},
+    "H+": {
+        "formula": "H+", "charge": 1, "composition": {"H": 1},
+    },
+    "Na+": {
+        "formula": "Na+", "charge": 1, "composition": {"Na": 1},
+    },
+    "NH4+": {
+        "formula": "NH4+", "charge": 1, "composition": {"N": 1, "H": 4},
+    },
+    "[M-H]-": {
+        "formula": "-H", "charge": -1, "composition": {"H": -1},
+    },
+    "[M+Cl]-": {
+        "formula": "Cl", "charge": -1, "composition": {"Cl": 1},
+    },
+    "[M+HCOO]-": {
+        "formula": "HCOO", "charge": -1,
+        "composition": {"C": 1, "H": 1, "O": 2},
+    },
+    "[M+CH3COO]-": {
+        "formula": "CH3COO", "charge": -1,
+        "composition": {"C": 2, "H": 3, "O": 2},
+    },
+    "[M+Na-2H]-": {
+        "formula": "Na-2H", "charge": -1,
+        "composition": {"Na": 1, "H": -2},
+    },
+    "[M+TFA-H]-": {
+        "formula": "C2F3O2", "charge": -1,
+        "composition": {"C": 2, "F": 3, "O": 2},
+    },
 }
 
 _DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 _SPECTRA_DIR = _DATA_DIR / "spectra"
 _DEFAULT_CSV_LIBRARY = _SPECTRA_DIR / "highresnps april 2026 shimadzu.csv"
+_DEFAULT_CENTROIDED_LIBRARY = _DATA_DIR / "library_centroided.ndjson"
 
 _ELECTRON_MASS = 0.000548579909065
 _PROTON_MASS = 1.007276466621
@@ -100,11 +130,24 @@ def _resolve_json_library() -> Path:
     # Return the project default (for writing/conversion) even if it doesn't exist yet
     return _DATA_DIR / "library.json"
 
+
+def _resolve_centroided_library() -> Path:
+    """Find library_centroided.ndjson in cwd, cwd/data, or project data dir."""
+    candidates = [
+        Path.cwd() / "library_centroided.ndjson",
+        Path.cwd() / "data" / "library_centroided.ndjson",
+        _DEFAULT_CENTROIDED_LIBRARY,
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return _DEFAULT_CENTROIDED_LIBRARY
+
 # ── helpers ────────────────────────────────────────────────────────────────
 
 
 def _calculate_formula_mass(formula: str, adduct: str) -> float | None:
-    """Calculate monoisotopic [M+adduct]+ m/z with charged-adduct masses.
+    """Calculate monoisotopic m/z with charged adduct/ionization masses.
 
     Returns None if pyteomics is not installed or the formula is invalid.
     """
@@ -418,6 +461,14 @@ class _LibraryHit:
     intensity: np.ndarray
 
 
+@dataclass
+class _LibrarySearchIndex:
+    """Flattened MS/MS library entries sorted by precursor m/z."""
+    entries: list[dict[str, Any]]
+    precursor_mz: np.ndarray
+    source_name: str
+
+
 @dataclass(frozen=True)
 class _FormulaCandidate:
     """One possible fragment formula assignment for a peak."""
@@ -684,7 +735,52 @@ def _ensure_matchms_json_library(csv_path: Path, json_path: Path) -> None:
         _convert_csv_to_matchms_json(csv_path, json_path)
 
 
-def _load_matchms_json_library(path: Path) -> list[dict[str, Any]]:
+def _prepare_library_entry(
+    *,
+    name: str,
+    formula: str,
+    database_id: str,
+    precursor_mz: float,
+    ionmode: str,
+    mz: np.ndarray,
+    intensity: np.ndarray,
+) -> dict[str, Any] | None:
+    if mz.size == 0 or intensity.size == 0 or mz.size != intensity.size:
+        return None
+    mask = np.isfinite(mz) & np.isfinite(intensity) & (intensity > 0)
+    if not np.any(mask):
+        return None
+    mz = np.asarray(mz[mask], dtype=np.float64)
+    intensity = np.asarray(intensity[mask], dtype=np.float64)
+    order = np.argsort(mz)
+    mz = mz[order]
+    intensity = intensity[order]
+    norm = float(np.linalg.norm(intensity))
+    if norm <= 0:
+        return None
+    return {
+        "name": name,
+        "formula": formula,
+        "database_id": database_id,
+        "precursor_mz": precursor_mz,
+        "ionmode": ionmode,
+        "mz": mz,
+        "intensity": intensity,
+        "intensity_norm": intensity / norm,
+        "num_peaks": int(len(mz)),
+    }
+
+
+def _build_library_index(entries: list[dict[str, Any]], source_name: str) -> _LibrarySearchIndex:
+    entries.sort(key=lambda entry: float(entry.get("precursor_mz") or 0.0))
+    precursor_mz = np.array(
+        [float(entry.get("precursor_mz") or 0.0) for entry in entries],
+        dtype=np.float64,
+    )
+    return _LibrarySearchIndex(entries=entries, precursor_mz=precursor_mz, source_name=source_name)
+
+
+def _load_matchms_json_library(path: Path) -> _LibrarySearchIndex:
     with path.open("r", encoding="utf-8") as handle:
         raw = json.load(handle)
     library: list[dict[str, Any]] = []
@@ -694,72 +790,145 @@ def _load_matchms_json_library(path: Path) -> list[dict[str, Any]]:
             continue
         mz = np.array([float(p[0]) for p in peaks], dtype=np.float64)
         intensity = np.array([float(p[1]) for p in peaks], dtype=np.float64)
-        library.append({
-            "name": str(item.get("compound_name") or item.get("name") or ""),
-            "formula": str(item.get("formula") or ""),
-            "database_id": str(item.get("database_id") or ""),
-            "precursor_mz": float(item.get("precursor_mz") or 0.0),
-            "ionmode": str(item.get("ionmode") or ""),
-            "mz": mz,
-            "intensity": intensity,
-            "num_peaks": int(len(mz)),
-        })
-    return library
+        entry = _prepare_library_entry(
+            name=str(item.get("compound_name") or item.get("name") or ""),
+            formula=str(item.get("formula") or ""),
+            database_id=str(item.get("database_id") or ""),
+            precursor_mz=float(item.get("precursor_mz") or 0.0),
+            ionmode=str(item.get("ionmode") or ""),
+            mz=mz,
+            intensity=intensity,
+        )
+        if entry is not None:
+            library.append(entry)
+    return _build_library_index(library, path.name)
+
+
+def _load_centroided_ndjson_library(path: Path) -> _LibrarySearchIndex:
+    library: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            compound_name = str(item.get("name") or item.get("identifier") or "")
+            formula = str(item.get("formula") or "")
+            database_id = str(item.get("identifier") or item.get("id") or "")
+            for spectrum in item.get("spectra") or []:
+                mz_values = spectrum.get("mz") or []
+                intensity_values = spectrum.get("intensity") or []
+                if not mz_values or not intensity_values:
+                    continue
+                entry = _prepare_library_entry(
+                    name=compound_name,
+                    formula=formula,
+                    database_id=database_id or str(spectrum.get("id") or ""),
+                    precursor_mz=float(spectrum.get("precursor_mz") or 0.0),
+                    ionmode=str(spectrum.get("polarity") or ""),
+                    mz=np.asarray(mz_values, dtype=np.float64),
+                    intensity=np.asarray(intensity_values, dtype=np.float64),
+                )
+                if entry is not None:
+                    library.append(entry)
+    return _build_library_index(library, path.name)
+
+
+def _cosine_greedy_score(
+    query_mz: np.ndarray,
+    query_intensity_norm: np.ndarray,
+    ref_mz: np.ndarray,
+    ref_intensity_norm: np.ndarray,
+    tolerance_da: float,
+) -> tuple[float, int]:
+    """Return MatchMS-like greedy cosine score and matched peak count."""
+    pairs: list[tuple[float, int, int]] = []
+    for qi, mz in enumerate(query_mz):
+        start = int(np.searchsorted(ref_mz, mz - tolerance_da, side="left"))
+        stop = int(np.searchsorted(ref_mz, mz + tolerance_da, side="right"))
+        for ri in range(start, stop):
+            pairs.append((
+                float(query_intensity_norm[qi] * ref_intensity_norm[ri]),
+                qi,
+                ri,
+            ))
+
+    if not pairs:
+        return 0.0, 0
+
+    pairs.sort(reverse=True)
+    used_query: set[int] = set()
+    used_ref: set[int] = set()
+    score = 0.0
+    matches = 0
+    for contribution, qi, ri in pairs:
+        if qi in used_query or ri in used_ref:
+            continue
+        used_query.add(qi)
+        used_ref.add(ri)
+        score += contribution
+        matches += 1
+
+    return min(score, 1.0), matches
 
 
 def _search_json_library_with_matchms(
     query_mz: np.ndarray,
     query_intensity: np.ndarray,
-    library: list[dict[str, Any]],
+    library: _LibrarySearchIndex,
     *,
     precursor_mz: float | None = None,
     precursor_ppm: float = 50.0,
     tolerance_da: float = 0.02,
     top_n: int = 10,
 ) -> list[_LibraryHit]:
-    """Search a centroided MS/MS peak list against MatchMS JSON library entries."""
-    try:
-        from matchms import Spectrum
-        from matchms.similarity import CosineGreedy
-    except ImportError as exc:
-        raise RuntimeError("matchms is not installed. Install with: pip install -e '.[gui]'") from exc
-
+    """Search a centroided MS/MS peak list against MatchMS-style JSON entries."""
     if query_mz.size == 0 or query_intensity.size == 0:
         return []
 
-    query = Spectrum(
-        mz=np.asarray(query_mz, dtype=np.float64),
-        intensities=np.asarray(query_intensity, dtype=np.float64),
-        metadata={"precursor_mz": 0.0},
-    )
-    similarity = CosineGreedy(tolerance=tolerance_da)
-    scored: list[tuple[float, int, dict[str, Any]]] = []
+    query_mz = np.asarray(query_mz, dtype=np.float64)
+    query_intensity = np.asarray(query_intensity, dtype=np.float64)
+    order = np.argsort(query_mz)
+    query_mz = query_mz[order]
+    query_intensity = query_intensity[order]
+    query_norm = float(np.linalg.norm(query_intensity))
+    if query_norm <= 0:
+        return []
+    query_intensity_norm = query_intensity / query_norm
 
-    for entry in library:
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    precursor_tol = (
+        precursor_mz * precursor_ppm * 1e-6
+        if precursor_mz is not None and precursor_mz > 0
+        else None
+    )
+
+    if precursor_tol is not None:
+        lo = float(precursor_mz - precursor_tol)
+        hi = float(precursor_mz + precursor_tol)
+        start = int(np.searchsorted(library.precursor_mz, lo, side="left"))
+        stop = int(np.searchsorted(library.precursor_mz, hi, side="right"))
+        candidates = library.entries[start:stop]
+    else:
+        candidates = library.entries
+
+    for entry in candidates:
         ref_precursor = float(entry.get("precursor_mz") or 0.0)
-        if precursor_mz and ref_precursor > 0:
-            tol = precursor_mz * precursor_ppm * 1e-6
-            if abs(ref_precursor - precursor_mz) > tol:
-                continue
-        ref = Spectrum(
-            mz=entry["mz"],
-            intensities=entry["intensity"],
-            metadata={
-                "compound_name": entry.get("name", ""),
-                "formula": entry.get("formula", ""),
-                "database_id": entry.get("database_id", ""),
-                "precursor_mz": 0.0,
-            },
+        if precursor_tol is not None and ref_precursor <= 0:
+            continue
+
+        score, matches = _cosine_greedy_score(
+            query_mz,
+            query_intensity_norm,
+            np.asarray(entry["mz"], dtype=np.float64),
+            np.asarray(entry["intensity_norm"], dtype=np.float64),
+            tolerance_da,
         )
-        pair = similarity.pair(query, ref)
-        score = float(pair["score"])
-        matches = int(pair["matches"])
         if score > 0 and matches > 0:
             scored.append((score, matches, entry))
 
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    scored = heapq.nlargest(top_n, scored, key=lambda item: (item[0], item[1]))
     hits: list[_LibraryHit] = []
-    for rank, (score, matches, entry) in enumerate(scored[:top_n], start=1):
+    for rank, (score, matches, entry) in enumerate(scored, start=1):
         hits.append(_LibraryHit(
             rank=rank,
             name=str(entry.get("name", "")),
@@ -796,7 +965,7 @@ def _find_matching_msms(
             reader.prefetch_experiment(sample_index, exp.index)
         except Exception:
             continue
-        for ci in range(exp.cycle_count):
+        for ci in reader.get_cycle_indices(sample_index, exp.index):
             if cancel_event is not None and cancel_event.is_set():
                 raise _ExtractionCancelled
             row = reader._prefetch_cache.get((sample_index, exp.index, ci))
@@ -871,7 +1040,7 @@ class WiffGuiApp(tk.Tk):
         self._extraction_cancel_event: threading.Event | None = None
         self._library_queue: queue.Queue[tuple[str, Any]] | None = None
         self._library_thread: threading.Thread | None = None
-        self._json_library_cache: list[dict[str, Any]] | None = None
+        self._json_library_cache: _LibrarySearchIndex | None = None
         self._library_hits_by_iid: dict[str, _LibraryHit] = {}
         self._current_library_hit: _LibraryHit | None = None
 
@@ -950,7 +1119,7 @@ class WiffGuiApp(tk.Tk):
         self._adduct_var = tk.StringVar(value="H+")
         self._adduct_combo = ttk.Combobox(
             frow1, textvariable=self._adduct_var, state="readonly",
-            values=list(_ADDUCTS.keys()), width=5,
+            values=list(_ADDUCTS.keys()), width=12,
         )
         self._adduct_combo.pack(side=tk.LEFT, padx=(4, 8))
         self._calc_btn = ttk.Button(
@@ -1447,7 +1616,9 @@ class WiffGuiApp(tk.Tk):
         times_arr = np.array(self._current_xic.times)
         idx = int(np.argmin(np.abs(times_arr - event.xdata)))
         rt_clicked = times_arr[idx]
-        cycle = idx  # XIC index maps 1:1 to cycle index
+        cycle = self._reader.get_cycle_indices(
+            self._current_sample_idx, self._current_ms1_idx
+        )[idx]
 
         self._set_status(f"Loading spectrum at RT={rt_clicked:.2f} min (cycle {cycle})…")
 
@@ -1731,11 +1902,16 @@ class WiffGuiApp(tk.Tk):
         if self._library_thread is not None and self._library_thread.is_alive():
             return
 
+        centroided_path = _resolve_centroided_library()
         json_path = _resolve_json_library()
-        if not json_path.exists() and not _DEFAULT_CSV_LIBRARY.exists():
+        if (
+            not centroided_path.exists()
+            and not json_path.exists()
+            and not _DEFAULT_CSV_LIBRARY.exists()
+        ):
             messagebox.showerror(
                 "Library not found",
-                f"No library.json found in cwd, cwd/data, or project data dir,\n"
+                f"No library_centroided.ndjson or library.json found in cwd, cwd/data, or project data dir,\n"
                 f"and no CSV library at:\n{_DEFAULT_CSV_LIBRARY}",
             )
             return
@@ -1748,17 +1924,23 @@ class WiffGuiApp(tk.Tk):
         self._library_queue = result_queue
         self._library_btn.config(state=tk.DISABLED)
         self._library_tree.delete(*self._library_tree.get_children())
-        self._set_status("Searching HighResNPS MatchMS JSON library...")
+        self._set_status("Searching HighResNPS MS/MS library...")
 
         def _worker() -> None:
             try:
+                centroided_path_local = _resolve_centroided_library()
                 json_path_local = _resolve_json_library()
-                if not json_path_local.exists() and _DEFAULT_CSV_LIBRARY.exists():
-                    _ensure_matchms_json_library(_DEFAULT_CSV_LIBRARY, json_path_local)
-                elif not json_path_local.exists():
-                    raise FileNotFoundError(f"No library found: {json_path_local}")
                 if self._json_library_cache is None:
-                    library = _load_matchms_json_library(json_path_local)
+                    if centroided_path_local.exists():
+                        library = _load_centroided_ndjson_library(centroided_path_local)
+                    else:
+                        if not json_path_local.exists() and _DEFAULT_CSV_LIBRARY.exists():
+                            _ensure_matchms_json_library(_DEFAULT_CSV_LIBRARY, json_path_local)
+                        elif not json_path_local.exists():
+                            raise FileNotFoundError(
+                                f"No library found: {centroided_path_local} or {json_path_local}"
+                            )
+                        library = _load_matchms_json_library(json_path_local)
                     self._json_library_cache = library
                 else:
                     library = self._json_library_cache
@@ -1770,7 +1952,7 @@ class WiffGuiApp(tk.Tk):
                     tolerance_da=0.02,
                     top_n=10,
                 )
-                result_queue.put(("result", hits))
+                result_queue.put(("result", (hits, library.source_name, len(library.entries))))
             except Exception as exc:
                 result_queue.put(("error", str(exc)))
 
@@ -1790,7 +1972,8 @@ class WiffGuiApp(tk.Tk):
                 break
             if kind == "result":
                 self._finish_library_search()
-                self._populate_library_hits(payload)
+                hits, source_name, entry_count = payload
+                self._populate_library_hits(hits, source_name, entry_count)
                 keep_polling = False
             elif kind == "error":
                 self._finish_library_search()
@@ -1805,12 +1988,17 @@ class WiffGuiApp(tk.Tk):
         self._library_thread = None
         self._library_btn.config(state=tk.NORMAL if self._current_msms_spectrum is not None else tk.DISABLED)
 
-    def _populate_library_hits(self, hits: list[_LibraryHit]) -> None:
+    def _populate_library_hits(
+        self,
+        hits: list[_LibraryHit],
+        source_name: str,
+        entry_count: int,
+    ) -> None:
         self._library_tree.delete(*self._library_tree.get_children())
         self._library_hits_by_iid = {}
         self._current_library_hit = None
         if not hits:
-            self._set_status("HighResNPS library search: no hits.")
+            self._set_status(f"HighResNPS library search ({source_name}, {entry_count:,} spectra): no hits.")
             return
         for hit in hits:
             display = f"{hit.rank}. {hit.name}"
@@ -1827,7 +2015,7 @@ class WiffGuiApp(tk.Tk):
             )
         best = hits[0]
         self._set_status(
-            f"HighResNPS library search: best {best.name} "
+            f"HighResNPS library search ({source_name}, {entry_count:,} spectra): best {best.name} "
             f"(score={best.score:.3f}, matched peaks={best.matches}, precursor={best.precursor_mz:.4f})"
         )
 
@@ -1855,7 +2043,9 @@ class WiffGuiApp(tk.Tk):
         # Find nearest RT in the XIC → cycle index
         times_arr = np.array(self._current_xic.times)
         idx = int(np.argmin(np.abs(times_arr - rt)))
-        cycle = idx  # XIC index maps 1:1 to cycle index
+        cycle = self._reader.get_cycle_indices(
+            self._current_sample_idx, self._current_ms1_idx
+        )[idx]
         try:
             spec = self._reader.get_spectrum(
                 self._current_sample_idx, self._current_ms1_idx, cycle,

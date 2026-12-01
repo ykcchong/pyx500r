@@ -22,30 +22,34 @@ Usage::
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import struct
 from collections.abc import Iterator, Sequence
+from dataclasses import asdict, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-from .crypto import QSESSION_PAGE_SIZE, QSESSION_PASSWORD, decrypt_database
+from .crypto import QSESSION_PASSWORD, decrypt_database
 from .models import (
     CompoundInfo,
     LibraryHit,
     QuantPeakInfo,
     QuantSampleInfo,
+    ReadIssue,
     XicChromatogram,
     XicInfo,
 )
 from .rtparts import load_rtparts_stream, read_compounds, read_multidata
-from .xic_gap import build_xic_index, parse_xic_blobs
 
+_XIC_NUMBER = r"[+\-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-]?\d+)?"
 _XIC_ID_RE = re.compile(
     r"^\[(?P<group>\d+):(?P<replicate>\d+)\]_(?P<type>.) "
     r"XicScan (?P<sample>.+) "
-    r"(?P<mz_lower>[\d.]+)-(?P<mz_upper>[\d.]+)$"
+    rf"(?P<mz_lower>{_XIC_NUMBER})-(?P<mz_upper>{_XIC_NUMBER})$"
 )
 
 
@@ -71,7 +75,8 @@ class QSessionReader:
         if not self.path.exists():
             raise FileNotFoundError(f"QSession file does not exist: {self.path}")
 
-        raw_db = None
+        self._conn = None
+        self._read_issues: dict[tuple[str, str | None], ReadIssue] = {}
         last_err = None
         for page_size in self._PAGE_SIZES:
             try:
@@ -80,7 +85,7 @@ class QSessionReader:
                 )
                 self._conn = self._connect(raw_db)
                 break
-            except Exception as e:
+            except (sqlite3.Error, ValueError, OSError) as e:
                 last_err = e
                 continue
 
@@ -99,6 +104,7 @@ class QSessionReader:
 
         # caches
         self._xic_info_cache: dict[str, XicInfo] = {}
+        self._xic_listing_cache: dict[str | None, list[XicInfo]] = {}
         self._xic_data_cache: dict[str, XicChromatogram] = {}
         self._chromatogram_cache: dict[tuple[int, int], XicChromatogram | None] = {}
         self._multidata_cache: dict[str, Any] | None = None
@@ -119,29 +125,42 @@ class QSessionReader:
 
     @staticmethod
     def _connect(raw_db: bytes) -> sqlite3.Connection:
-        """Connect to an in-memory SQLite database from raw bytes.
+        from ._sqlite import connect_snapshot
+        return connect_snapshot(raw_db)
 
-        Tries ``deserialize()`` first (fast, in-memory), falls back to a
-        temp file if the SQLite version doesn't support the page size.
+    def _flag(self, code, message, record_id=None, severity="error"):
+        issue = ReadIssue(code, message, severity, record_id=record_id)
+        self._read_issues[(code, record_id)] = issue
+        return issue
+
+    @property
+    def read_issues(self) -> tuple[ReadIssue, ...]:
+        """Recoverable diagnostics from records inspected so far."""
+        return tuple(self._read_issues.values())
+
+    def export_metadata(self, path: str | Path | None = None, *, include_blobs=False) -> dict:
+        """Preserve every stored table/column, including opaque method/result blobs.
+
+        BLOBs are described by size/hash or included as reversible base64.
+        Export does not deserialize method objects or recalculate results.
         """
-        # Try deserialize first
-        if hasattr(sqlite3.Connection, "deserialize"):
-            try:
-                conn = sqlite3.connect(":memory:")
-                conn.deserialize(raw_db)
-                return conn
-            except sqlite3.Error:
-                pass  # fall through to temp file
-
-        # Temp file fallback
-        import tempfile
-        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-        try:
-            tmp.write(raw_db)
-            tmp.flush()
-        finally:
-            tmp.close()
-        return sqlite3.connect(tmp.name)
+        from ._metadata import json_value
+        schema = dict(self._conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall())
+        tables = {}
+        for name in schema:
+            quoted = '"' + name.replace('"', '""') + '"'
+            tables[name] = [dict(row) for row in self._conn.execute(f"SELECT * FROM {quoted}")]
+        result = {
+            "format": "pyx500r.qsession.metadata.v1", "source": str(self.path),
+            "schema": schema, "tables": json_value(tables, include_blobs),
+            "diagnostics_scope": "encountered_reads",
+            "read_issues": [asdict(issue) for issue in self.read_issues],
+        }
+        if path is not None:
+            Path(path).write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+        return result
 
     # ------------------------------------------------------------------ #
     # metadata
@@ -199,6 +218,8 @@ class QSessionReader:
         sample_key :
             If given, only XICs belonging to this sample key are returned.
         """
+        if sample_key in self._xic_listing_cache:
+            return list(self._xic_listing_cache[sample_key])
         if sample_key is not None:
             rows = self._conn.execute(
                 "SELECT ID, SampleKey, status FROM XicRawTable "
@@ -213,16 +234,19 @@ class QSessionReader:
         result: list[XicInfo] = []
         for row in rows:
             info = self._parse_xic_id(row["ID"], row["SampleKey"], row["status"])
-            if info is not None:
-                result.append(info)
-                self._xic_info_cache[info.xic_id] = info
+            if info is None:
+                self._flag("unrecognized_xic_id", "Cannot interpret the stored XIC identifier.", row["ID"], "warning")
+                info = XicInfo(row["ID"], row["SampleKey"], 0.0, 0.0, 0, 0, row["status"])
+            result.append(info)
+            self._xic_info_cache[info.xic_id] = info
+        self._xic_listing_cache[sample_key] = result
         return result
 
     def get_xic(self, xic_id: str) -> XicChromatogram:
         """Retrieve a single XIC by its ID."""
         cached = self._xic_data_cache.get(xic_id)
         if cached is not None:
-            return cached
+            return replace(cached, times=list(cached.times), intensities=list(cached.intensities))
 
         row = self._conn.execute(
             "SELECT ID, SampleKey, Xdata, Ydata, status FROM XicRawTable WHERE ID = ?",
@@ -234,36 +258,27 @@ class QSessionReader:
         return self._build_xic(row)
 
     def get_xic_by_mz_range(
-        self,
-        sample_key: str,
-        mz_lower: float,
-        mz_upper: float,
+        self, sample_key: str, mz_lower: float, mz_upper: float, *,
+        group_index=None, replicate_index=None, require_unique=False,
     ) -> XicChromatogram | None:
-        """Retrieve the first XIC matching a sample key and m/z window."""
-        # Use a tolerance-based match to account for floating-point drift
-        tol = 0.001
-        rows = self._conn.execute(
-            "SELECT ID, SampleKey, Xdata, Ydata, status FROM XicRawTable "
-            "WHERE SampleKey = ? AND ID LIKE ?",
-            (sample_key, f"% {mz_lower:.6f}-{mz_upper:.6f}"),
-        ).fetchall()
+        """Find a stored window, optionally restricting its period/experiment.
 
-        # Fallback: fuzzy match
-        if not rows:
-            all_rows = self._conn.execute(
-                "SELECT ID, SampleKey, Xdata, Ydata, status FROM XicRawTable "
-                "WHERE SampleKey = ?",
-                (sample_key,),
-            ).fetchall()
-            for r in all_rows:
-                info = self._parse_xic_id(r["ID"], r["SampleKey"], r["status"])
-                if info and abs(info.mz_lower - mz_lower) < tol and abs(info.mz_upper - mz_upper) < tol:
-                    rows = [r]
-                    break
-
-        if not rows:
+        Bounds allow 0.001 m/z formatting drift. Ambiguous matches are flagged
+        and return None when require_unique=True; otherwise the first ID wins.
+        """
+        matches = []
+        for info in self.list_xics(sample_key):
+            if info is None or abs(info.mz_lower-mz_lower) >= 0.001 or abs(info.mz_upper-mz_upper) >= 0.001:
+                continue
+            if group_index is not None and info.group_index != group_index:
+                continue
+            if replicate_index is not None and info.replicate_index != replicate_index:
+                continue
+            matches.append(info)
+        if require_unique and len(matches) > 1:
+            self._flag("ambiguous_xic_match", "Multiple stored XICs match this sample/window.", f"{sample_key}:{mz_lower}-{mz_upper}", "warning")
             return None
-        return self._build_xic(rows[0])
+        return self.get_xic(matches[0].xic_id) if matches else None
 
     def iter_xics(
         self,
@@ -325,14 +340,20 @@ class QSessionReader:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _parse_xic_id(xic_id: str, sample_key: str, status: int) -> XicInfo | None:
+        if not isinstance(xic_id, str):
+            return None
         m = _XIC_ID_RE.match(xic_id)
         if not m:
+            return None
+        try:
+            lower, upper = float(m.group("mz_lower")), float(m.group("mz_upper"))
+        except ValueError:
             return None
         return XicInfo(
             xic_id=xic_id,
             sample_key=sample_key,
-            mz_lower=float(m.group("mz_lower")),
-            mz_upper=float(m.group("mz_upper")),
+            mz_lower=lower,
+            mz_upper=upper,
             group_index=int(m.group("group")),
             replicate_index=int(m.group("replicate")),
             status=int(status),
@@ -427,59 +448,39 @@ class QSessionReader:
     ) -> XicChromatogram:
         xic_id = row["ID"]
         cached = self._xic_data_cache.get(xic_id)
-        if cached is not None:
-            if not return_arrays:
-                return cached
-            # caller wants arrays — convert from the cached list version
-            times = np.asarray(cached.times, dtype=np.float64)
-            intensities = np.asarray(cached.intensities, dtype=np.float64)
-            return XicChromatogram(
-                xic_id=xic_id,
-                sample_key=cached.sample_key,
-                times=times,
-                intensities=intensities,
-                mz_lower=cached.mz_lower,
-                mz_upper=cached.mz_upper,
-                status=cached.status,
-            )
-
-        xdata: bytes = row["Xdata"]
-        ydata: bytes = row["Ydata"]
-
-        times = self._unpack_doubles(xdata)
-        intensities = self._unpack_doubles(ydata)
-
-        info = self._parse_xic_id(xic_id, row["SampleKey"], row["status"])
-        if info is None:
-            info = XicInfo(
-                xic_id=xic_id,
-                sample_key=row["SampleKey"],
-                mz_lower=0.0,
-                mz_upper=0.0,
-                group_index=0,
-                replicate_index=0,
-                status=row["status"],
-            )
-
-        if not return_arrays:
-            times = times.tolist() if isinstance(times, np.ndarray) else list(times)
-            intensities = (
-                intensities.tolist()
-                if isinstance(intensities, np.ndarray)
-                else list(intensities)
-            )
-
-        xic = XicChromatogram(
-            xic_id=xic_id,
-            sample_key=info.sample_key,
-            times=times,
-            intensities=intensities,
-            mz_lower=info.mz_lower,
-            mz_upper=info.mz_upper,
-            status=info.status,
-        )
-        self._xic_data_cache[xic_id] = xic
-        return xic
+        if cached is None:
+            issues = []
+            arrays = []
+            for column in ("Xdata", "Ydata"):
+                blob = row[column] or b""
+                if not isinstance(blob, (bytes, bytearray, memoryview)):
+                    issues.append(self._flag("invalid_" + column.lower(), f"{column} is not a binary float64 array.", xic_id))
+                    blob = b""
+                if len(blob) % 8:
+                    issues.append(self._flag("truncated_" + column.lower(),
+                        f"{column} has an incomplete float64 value; recovered its complete prefix.", xic_id))
+                arrays.append(self._unpack_doubles(blob))
+            times, intensities = arrays
+            if len(times) != len(intensities):
+                issues.append(self._flag("xic_length_mismatch", "XIC axis lengths differ; recovered aligned pairs.", xic_id))
+            count = min(len(times), len(intensities))
+            times, intensities = times[:count], intensities[:count]
+            valid = np.isfinite(times) & np.isfinite(intensities)
+            if not np.all(valid):
+                issues.append(self._flag("nonfinite_xic", "Removed nonfinite XIC pairs.", xic_id))
+                times, intensities = times[valid], intensities[valid]
+            if np.any(np.diff(times) < 0):
+                issues.append(self._flag("unordered_xic", "Stored XIC times are not monotonic; retained stored order.", xic_id, "warning"))
+            info = self._parse_xic_id(xic_id, row["SampleKey"], row["status"])
+            if info is None:
+                issues.append(self._flag("unrecognized_xic_id", "Cannot interpret the stored XIC identifier.", xic_id, "warning"))
+                info = XicInfo(xic_id, row["SampleKey"], 0.0, 0.0, 0, 0, row["status"])
+            cached = XicChromatogram(xic_id, info.sample_key, times, intensities,
+                                    info.mz_lower, info.mz_upper, info.status, tuple(issues))
+            self._xic_data_cache[xic_id] = cached
+        if return_arrays:
+            return replace(cached, times=np.array(cached.times), intensities=np.array(cached.intensities))
+        return replace(cached, times=list(cached.times), intensities=list(cached.intensities))
 
     # ------------------------------------------------------------------ #
     # compounds
@@ -492,7 +493,7 @@ class QSessionReader:
         """Iterate over compound definitions.
 
         V1: from RTParts BinaryFormatter blobs.
-        V2: from MultiData.customColumns blob (BF-serialized QuantCompounds).
+        V2: latest representative QualPeak row per stored PeakIndex.
         """
         if self._is_v2:
             yield from self._iter_compounds_v2()
@@ -500,9 +501,13 @@ class QSessionReader:
             yield from self._iter_compounds_v1()
 
     def _iter_compounds_v1(self) -> Iterator[CompoundInfo]:
-        stream = load_rtparts_stream(self._conn)
-        compounds, _meta = read_compounds(stream)
-        for c in compounds:
+        try:
+            stream = load_rtparts_stream(self._conn)
+            compounds, _meta = read_compounds(stream)
+        except (ValueError, IndexError, EOFError, struct.error, sqlite3.Error) as error:
+            self._flag("rtparts_compound_decode_error", str(error))
+            return
+        for compound_index,c in enumerate(compounds):
             ev1 = c.get("extraction_values1") or []
             ev2 = c.get("extraction_values2") or []
             yield CompoundInfo(
@@ -537,31 +542,28 @@ class QSessionReader:
                 summed_compounds=c.get("summed_compounds"),
                 extraction_values1=c.get("extraction_values1"),
                 extraction_values2=c.get("extraction_values2"),
+                index=compound_index,
             )
 
     def _iter_compounds_v2(self) -> Iterator[CompoundInfo]:
         """V2: extract compound names from QualPeak (latest QuantResultId per PeakIndex)."""
-        cur = self._conn.cursor()
-        cur.execute(
-            "SELECT q.PeakIndex, q.CompoundName, q.Formula"
-            " FROM QualPeak q"
-            " INNER JOIN ("
-            "  SELECT PeakIndex, MAX(QuantResultId) AS MaxResult"
-            "  FROM QualPeak GROUP BY PeakIndex"
-            " ) latest ON q.PeakIndex = latest.PeakIndex"
-            "  AND q.QuantResultId = latest.MaxResult"
-            " ORDER BY q.PeakIndex"
+        cur = self._conn.execute(
+            "SELECT * FROM (SELECT q.*, ROW_NUMBER() OVER (PARTITION BY PeakIndex "
+            "ORDER BY QuantResultId DESC, QuantSampleId ASC) AS _rank FROM QualPeak q) "
+            "WHERE _rank=1 ORDER BY PeakIndex"
         )
         for r in cur.fetchall():
             ci = r["PeakIndex"]
             yield CompoundInfo(
+                index=ci,
                 name=r["CompoundName"] or f"Compound_{ci}",
                 group_name="",
                 formula=r["Formula"],
                 charge_formula=None, adduct_formula=None,
-                precursor_mass=0.0, fragment_mass=0.0,
+                precursor_mass=r["BaseMass"] or 0.0, fragment_mass=0.0,
                 extraction_type=0, period=0, experiment=0,
-                mz_lower=0.0, mz_upper=0.0,
+                mz_lower=(r["ExtractionMass"] or 0.0)-(r["ExtractionWidth"] or 0.0)/2,
+                mz_upper=(r["ExtractionMass"] or 0.0)+(r["ExtractionWidth"] or 0.0)/2,
                 is_analyte=True, is_reportable=True,
                 is_non_targeted=False, is_summed=False,
                 is_from_multi_period_data=False,
@@ -577,12 +579,14 @@ class QSessionReader:
     def _load_multidata(self) -> dict[str, Any]:
         """Lazy-load the full MultiData object graph from RTParts (V1 only)."""
         if self._multidata_cache is None:
-            stream = load_rtparts_stream(self._conn)
-            data = read_multidata(stream)
-            raw = stream.getvalue()
-            blobs = parse_xic_blobs(raw)
-            data["xic_lookup"] = build_xic_index(blobs, len(data["samples"]))
-            data["xic_blobs"] = blobs
+            try:
+                stream = load_rtparts_stream(self._conn)
+                data = read_multidata(stream)
+            except (ValueError, IndexError, EOFError, struct.error, sqlite3.Error) as error:
+                self._flag("rtparts_decode_error", str(error))
+                data = {"compounds": [], "samples": [], "xic_lookup": {}, "xic_blobs": []}
+            for error in data.get("decode_errors", ()):
+                self._flag("xic_result_decode_error", error)
             self._multidata_cache = data
         return self._multidata_cache
 
@@ -612,7 +616,7 @@ class QSessionReader:
                 sample_id=row["sampleId"] or "",
                 sample_type=row["sampleType"] or 0,
                 sample_comment=row["sampleComment"],
-                dilution_factor=row["dilutionFactor"] or 1.0,
+                dilution_factor=1.0 if row["dilutionFactor"] is None else row["dilutionFactor"],
                 injection_volume=row["injectionVolume"] or 0.0,
                 user_name=row["userName"],
                 acq_method_name=row["acqMethodName"],
@@ -694,7 +698,7 @@ class QSessionReader:
             sample_id=row["sampleId"] or "",
             sample_type=row["sampleType"] or 0,
             sample_comment=row["sampleComment"],
-            dilution_factor=row["dilutionFactor"] or 1.0,
+            dilution_factor=1.0 if row["dilutionFactor"] is None else row["dilutionFactor"],
             injection_volume=row["injectionVolume"] or 0.0,
             user_name=row["userName"],
             acq_method_name=row["acqMethodName"],
@@ -747,7 +751,6 @@ class QSessionReader:
         enriched with XIC data from QualPeak."""
         ci = row["PeakIndex"]
         si = row["SampleId"] - 1
-        pi = row["Id"]
         xic_result = self._v2_xic_result(si, ci)
 
         return QuantPeakInfo(
@@ -1061,10 +1064,11 @@ class QSessionReader:
         Each :class:`LibraryHit` carries ``score``, ``name``, ``formula``,
         ``cas`` in addition to the standard ``fit``/``reverse_fit`` fields.
         """
+        import numpy as np
+
         from .libsearch import (
             LibrarySearcher,
         )
-        import numpy as np
 
         # Open library once
         if isinstance(library_db, LibrarySearcher):
@@ -1222,24 +1226,123 @@ class QSessionReader:
             if _own_searcher:
                 searcher.close()
 
-    def results_matrix(self) -> list[list[QuantPeakInfo]]:
+    def recalculate_compound(
+        self, compound_index, *, integration="stored", regression_type=None,
+        weighting=None, use_area=None, integration_options=None,
+        area_scale_factor=None, expected_rt=None, rt_window=None,
+        automatic=None, auto_options=None, regression_candidates=None,
+    ):
+        """Recalculate concentrations, optionally reintegrating the stored XICs.
+
+        ``stored`` uses corrected stored responses. ``manual`` reuses stored
+        boundaries/baselines; ``mql`` requires explicit integration_options.
+        These explicit modes require area_scale_factor when using areas.
+        ``method`` replays supported stored smoothing/manual/MQL settings and
+        exposes the ordinary workflow's area scale (60) separately from raw area.
+        Stored automatic-regression methods use decoded options; callers may
+        override automatic, auto_options or ordered regression_candidates.
+        Unsupported method steps are flagged. Stored results are never changed.
+        """
+        from .integration import integrate_manual, integrate_mql, integrate_method
+        from .quantitation import QuantitationRecord, recalculate_quantitation
+        compounds = self.list_compounds()
+        if self._is_v2:
+            ids = [r[0] for r in self._conn.execute("SELECT DISTINCT PeakIndex FROM QualPeak ORDER BY PeakIndex")]
+            definitions = dict(zip(ids,compounds))
+        else:
+            definitions = dict(enumerate(compounds))
+        if compound_index not in definitions:
+            raise IndexError(f"Compound index {compound_index} out of range")
+        compound = definitions[compound_index]
+        kind = compound.regression_type if regression_type is None else regression_type
+        weight = compound.regression_weighting if weighting is None else weighting
+        area = compound.regression_area if use_area is None else use_area
+        if kind is None or weight is None or area is None:
+            raise ValueError("Regression type, weighting and area/height choice must be explicit when absent from the session")
+        use_automatic = (compound.use_auto_regression and regression_type is None) if automatic is None else automatic
+        use_automatic = bool(use_automatic or auto_options is not None or regression_candidates is not None)
+        if use_automatic and auto_options is None:
+            from .auto_calibration import decode_auto_regression_options
+            if self._is_v2:
+                raise ValueError("Supply auto_options for a V2 session until its method blob can be decoded")
+            data = self._load_multidata()
+            if any('automatic regression options' in message for message in data.get('decode_errors',())):
+                raise ValueError("Stored auto-regression options could not be decoded; supply auto_options explicitly")
+            auto_options, stored_candidates = decode_auto_regression_options(data.get('auto_regression_options'))
+            if regression_candidates is None:
+                regression_candidates = stored_candidates
+        if integration not in ("stored", "manual", "mql", "method"):
+            raise ValueError("integration must be stored, manual, mql or method")
+        if integration == "mql" and integration_options is None:
+            raise ValueError("MQL recalculation requires explicit integration_options")
+        if integration not in ("stored", "method") and area and (area_scale_factor is None or not np.isfinite(area_scale_factor) or area_scale_factor <= 0):
+            raise ValueError("Reintegration requires an explicit positive area_scale_factor")
+        standard_id = None
+        if compound.internal_std_name:
+            matches = [ci for ci,c in definitions.items() if c.name == compound.internal_std_name]
+            if len(matches) != 1:
+                raise ValueError("Cannot uniquely resolve the compound's internal standard")
+            standard_id = matches[0]
+        def response(sample, ci):
+            peak = self.get_peak(sample.index,ci)
+            if integration == "stored":
+                issues = () if peak.valid_integration else (ReadIssue("invalid_stored_integration", "Stored peak is marked invalid.", sample_index=sample.index),)
+                return (peak.corrected_area if area else peak.corrected_height),peak,issues,None,1.0
+            chrom = self.get_chromatogram(sample.index,ci)
+            if chrom is None:
+                return None,peak,(ReadIssue("missing_xic", "No stored chromatogram for reintegration.", sample_index=sample.index),),None,1.0
+            if integration == "method":
+                parameters = peak.integration_parameters or definitions[ci].integration_parameters
+                result = integrate_method(chrom.times,chrom.intensities,parameters,
+                    area_scale_factor=area_scale_factor,**(integration_options or {}))
+            elif integration == "manual":
+                result = integrate_manual(chrom.times,chrom.intensities,peak.start_rt,peak.end_rt,start_y=peak.start_y,end_y=peak.end_y)
+            else:
+                result = integrate_mql(chrom.times,chrom.intensities,**integration_options)
+            issues = chrom.issues+result.issues
+            candidates = result.peaks
+            if expected_rt is not None and rt_window is not None:
+                candidates = tuple(p for p in candidates if abs(p.retention_time-expected_rt) <= rt_window/2)
+            if not candidates:
+                return None,peak,issues+(ReadIssue("no_integrated_peak", "No peak matched the integration criteria.", sample_index=sample.index),),None,1.0
+            chosen = min(candidates,key=lambda p:abs(p.retention_time-expected_rt)) if expected_rt is not None else max(candidates,key=lambda p:p.area)
+            scale = result.area_scale_factor if integration == "method" else area_scale_factor
+            value = chosen.area*scale if area else chosen.height
+            return value,peak,issues,chosen,scale if area else 1.0
+        records = []
+        for sample in self.list_samples():
+            try:
+                value,peak,issues,chosen,scale = response(sample,compound_index)
+                ir = ic = None
+                if standard_id is not None:
+                    ir,standard,standard_issues,_,_ = response(sample,standard_id)
+                    ic = standard.actual_concentration
+                    issues += standard_issues
+                    if ir is None:
+                        issues += (ReadIssue("missing_internal_standard", "Internal standard response is unavailable.",sample_index=sample.index),)
+                records.append(QuantitationRecord(sample.index,value,peak.actual_concentration,
+                    peak.use_for_calibration and sample.sample_type == 1,sample.dilution_factor,ir,ic,issues,chosen,scale))
+            except (IndexError, KeyError) as error:
+                records.append(QuantitationRecord(sample.index,None,issues=(ReadIssue("missing_quantitation_peak",str(error),sample_index=sample.index),)))
+        return recalculate_quantitation(records,kind,weight,automatic=use_automatic,auto_options=auto_options,regression_candidates=regression_candidates)
+
+    def results_matrix(self) -> list[list[QuantPeakInfo | None]]:
         """Return the full samples × compounds peak matrix."""
         if self._is_v2:
             return self._results_matrix_v2()
         return self._results_matrix_v1()
 
-    def _results_matrix_v2(self) -> list[list[QuantPeakInfo]]:
+    def _results_matrix_v2(self) -> list[list[QuantPeakInfo | None]]:
         samples = self.list_samples()
-        compounds = self.list_compounds()
-        ns = len(samples)
-        nc = len(compounds)
-        matrix: list[list[QuantPeakInfo | None]] = [
-            [None] * nc for _ in range(ns)
-        ]
+        compound_ids = [row[0] for row in self._conn.execute(
+            "SELECT DISTINCT PeakIndex FROM QualPeak ORDER BY PeakIndex")]
+        sample_positions = {sample.index: pos for pos, sample in enumerate(samples)}
+        compound_positions = {ci: pos for pos, ci in enumerate(compound_ids)}
+        matrix = [[None] * len(compound_ids) for _ in samples]
         for peak in self.iter_peaks():
-            si = peak.sample_index
-            ci = peak.compound_index
-            if 0 <= si < ns and 0 <= ci < nc:
+            si = sample_positions.get(peak.sample_index)
+            ci = compound_positions.get(peak.compound_index)
+            if si is not None and ci is not None:
                 matrix[si][ci] = peak
         return matrix
 
@@ -1284,59 +1387,38 @@ class QSessionReader:
         if key in self._chromatogram_cache:
             return self._chromatogram_cache[key]
 
-        data = self._load_multidata()
-        if sample_index < 0 or sample_index >= len(data["samples"]):
-            raise IndexError(f"Sample index {sample_index} out of range")
-        sample = data["samples"][sample_index]
-        if compound_index < 0 or compound_index >= len(data["compounds"]):
-            raise IndexError(f"Compound index {compound_index} out of range")
-        compound = data["compounds"][compound_index]
-
-        ev1 = compound.get("extraction_values1") or []
-        ev2 = compound.get("extraction_values2") or []
-        if not ev1 or not ev2:
-            self._chromatogram_cache[key] = None
-            return None
-
-        period = compound.get("period", 0)
-        experiment = compound.get("experiment", 0)
-        sample_signature = sample.get("sample_signature") or ""
-        xic_id = (
-            f"[{period}:{experiment}]_X "
-            f"XicScan {sample_signature} "
-            f"{ev1[0]}-{ev2[0]}"
-        )
-
-        row = self._conn.execute(
-            "SELECT Xdata, Ydata, status FROM XicRawTable WHERE ID = ?",
-            (xic_id,),
-        ).fetchone()
-        if row is None:
-            self._chromatogram_cache[key] = None
-            return None
-
-        xblob, yblob, status = row
-        if not xblob or not yblob:
-            self._chromatogram_cache[key] = None
-            return None
-
-        times = struct.unpack(f"<{len(xblob) // 8}d", xblob)
-        intensities = struct.unpack(f"<{len(yblob) // 8}d", yblob)
-        chrom = XicChromatogram(
-            xic_id=xic_id,
-            sample_key=sample_signature,
-            times=times,
-            intensities=intensities,
-            mz_lower=ev1[0],
-            mz_upper=ev2[0],
-            status=status,
-        )
+        if self._is_v2:
+            sample = self.get_sample(sample_index)
+            result = self._v2_xic_result(sample_index, compound_index)
+            mass, width = result.get("_extractionMass"), result.get("_extractionWidth")
+            if mass is None or width is None:
+                return None
+            signature = sample.sample_signature
+            if not isinstance(signature, str):
+                self._flag("unresolved_sample_signature", "Cannot map this sample signature to an XIC SampleKey.", str(key), "warning")
+                return None
+            chrom = self.get_xic_by_mz_range(signature, mass - width / 2, mass + width / 2, require_unique=True)
+        else:
+            data = self._load_multidata()
+            if sample_index < 0 or sample_index >= len(data["samples"]):
+                raise IndexError(f"Sample index {sample_index} out of range")
+            if compound_index < 0 or compound_index >= len(data["compounds"]):
+                raise IndexError(f"Compound index {compound_index} out of range")
+            sample = data["samples"][sample_index]
+            compound = data["compounds"][compound_index]
+            lower, upper = compound.get("extraction_values1") or [], compound.get("extraction_values2") or []
+            if not lower or not upper:
+                return None
+            signature = sample.get("sample_signature") or ""
+            period, experiment = compound.get("period", 0), compound.get("experiment", 0)
+            xic_id = f"[{period}:{experiment}]_X XicScan {signature} {lower[0]}-{upper[0]}"
+            row = self._conn.execute(
+                "SELECT ID, SampleKey, Xdata, Ydata, status FROM XicRawTable WHERE ID = ?", (xic_id,)
+            ).fetchone()
+            chrom = self._build_xic(row) if row else self.get_xic_by_mz_range(signature, lower[0], upper[0], group_index=period, replicate_index=experiment, require_unique=True)
         self._chromatogram_cache[key] = chrom
         return chrom
 
     @staticmethod
     def _unpack_doubles(blob: bytes) -> np.ndarray | Sequence[float]:
-        if len(blob) % 8 != 0:
-            return []
-        # read-only view is safe — the sqlite blob buffer is immutable
-        return np.frombuffer(blob, dtype=np.float64)
+        return np.frombuffer(blob, dtype="<f8", count=len(blob) // 8)
